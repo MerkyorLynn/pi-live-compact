@@ -17,13 +17,19 @@ Pi 自己的压缩要等到窗口快满，再调一次模型写摘要。这个�
 ## 安装
 
 ```sh
-pi install git:github.com/MerkyorLynn/pi-live-compact
+pi install npm:pi-live-compact
 ```
 
 试一次、不写入配置：
 
 ```sh
-pi -e git:github.com/MerkyorLynn/pi-live-compact
+pi -e npm:pi-live-compact
+```
+
+也可以从 git 安装：
+
+```sh
+pi install git:github.com/MerkyorLynn/pi-live-compact
 ```
 
 ## 怎么切

@@ -5,6 +5,14 @@
   "license": "MIT",
   "type": "module",
   "author": "MerkyorLynn <268568828+MerkyorLynn@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MerkyorLynn/pi-live-compact.git"
+  },
+  "homepage": "https://github.com/MerkyorLynn/pi-live-compact#readme",
+  "bugs": {
+    "url": "https://github.com/MerkyorLynn/pi-live-compact/issues"
+  },
   "keywords": ["pi-package", "pi-extension", "compaction"],
   "files": ["src", "README.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
