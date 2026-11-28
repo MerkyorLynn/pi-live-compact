@@ -1,10 +1,12 @@
 # Pi Live Compact
 
-0.1.5 在 Pi 1.7.0 上完成 GLM‑5.3 Flash 和 StepC 各两组固定 20 题对照。[测评结果](https://github.com/MerkyorLynn/pi-live-compact/pull/2)
+![GLM-5.3 Flash 测评：原版 Pi、Live Compact 0.1.4 和 0.1.5](docs/benchmark-pi-glm53-three-way-0.1.5.png)
 
-![Pi 0.1.4 GLM-5.3 Flash benchmark](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png)
+GLM‑5.3 Flash 在 Pi 1.7.0 上使用相同的 20 道 WebUniverse 任务、题序和评分器，比较原版 Pi、Live Compact 0.1.4 和 0.1.5。插件两组取自 0.1.5 发布测评，原版 Pi 在同配置下补测。[逐题数据与原始计数](docs/benchmark-pi-glm53-three-way-0.1.5.json) · [绘图脚本](docs/render-benchmark-pi-glm53-three-way.py)
 
-0.1.4 GLM-5.3 Flash 历史报告： [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
+0.1.5 的 GLM 与 StepC 发布测评详见 [PR #2](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
+
+0.1.4 GLM-5.3 Flash 历史报告： [原对照图](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png) · [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
 
 发布后非阻断 STEP5 观察： [逐题 Markdown](docs/benchmark-pi-step5-postrelease-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-step5-postrelease-2026-11-16.json)
 
