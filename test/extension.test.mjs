@@ -240,13 +240,14 @@ test("settle sweep and recall are opt-in and settle returns only entries", () =>
 });
 
 test("cut telemetry provides metadata and estimates for each proposed edit", () => {
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const { handlers, ctx } = setup();
   const before = loggedEvents().length;
   handlers.turn_end(boundary({ turnIndex: 12 }), ctx);
   const cuts = loggedEvents().slice(before).filter((event) => event.event === "cut");
   assert.equal(cuts.length, 2);
   assert.ok(cuts.every((event) => event.originalTokens > event.cardTokens && event.tailTokens > 0
-    && event.turnIndex === 12 && event.backup === "exists" && event.version === "0.1.4"));
+    && event.turnIndex === 12 && event.backup === "exists" && event.version === version));
   assert.ok(cuts[0].tailTokens > cuts[1].tailTokens);
 });
 

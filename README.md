@@ -1,8 +1,10 @@
 # Pi Live Compact
 
-![Pi GLM-5.3 Flash benchmark](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png)
+0.1.5 在 Pi 1.7.0 上完成 GLM‑5.3 Flash 和 StepC 各两组固定 20 题对照。[测评结果](https://github.com/MerkyorLynn/pi-live-compact/pull/2)
 
-最新 GLM-5.3 Flash release-gate 报告： [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
+![Pi 0.1.4 GLM-5.3 Flash benchmark](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png)
+
+0.1.4 GLM-5.3 Flash 历史报告： [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
 
 发布后非阻断 STEP5 观察： [逐题 Markdown](docs/benchmark-pi-step5-postrelease-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-step5-postrelease-2026-11-16.json)
 
