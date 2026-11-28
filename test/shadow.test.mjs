@@ -143,3 +143,20 @@ test("a writer in another process cannot evict an active session", () => {
     else process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB = previous;
   }
 });
+
+test("a failed rename cleans temporary artifacts", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-lc-shadow-failed-rename-"));
+  const source = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    fs.renameSync = () => { throw Object.assign(new Error("fixture failure"), { code: "EIO" }); };
+    syncBuiltinESMExports();
+    const { rememberOriginal } = await import(${JSON.stringify(new URL("../src/shadow.mjs", import.meta.url).href)});
+    const result = rememberOriginal({ targetId: "same", text: "body" }, "session", process.argv[1]);
+    console.log(result.status);
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, root], { encoding: "utf8", timeout: 5000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), "unavailable");
+  assert.deepEqual(readdirSync(join(root, "v3", sha256("session").slice(0, 32))), []);
+});

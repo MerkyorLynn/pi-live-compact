@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, resolveStartTokens, resolveGuardUserSpans } from "../src/plan.mjs";
+import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, renderCut, resolveStartTokens, resolveGuardUserSpans } from "../src/plan.mjs";
 import { rememberOriginal } from "../src/shadow.mjs";
 
 function result(id, name, text, extra = {}) {
@@ -274,4 +274,34 @@ test("uses backup-aware recovery text and distinguishes a historical read", () =
   assert.equal(cardText(cut), prefix + "原文未备份、不可取回。重新运行同一工具前先确认其副作用。" + suffix);
   assert.equal(cardText({ ...cut, toolName: "read" }), prefix.replace("bash", "read")
     + "原文未备份、不可取回。重新运行同一工具前先确认其副作用。如需重读当前文件，文件此后可能已被修改。" + suffix);
+});
+
+test("parses a window percentage while preserving absolute and automatic thresholds", () => {
+  assert.equal(resolveStartTokens(1_000_000, { PI_LIVE_COMPACT_START: "10%" }), 100_000);
+  assert.equal(resolveStartTokens(80_000, { PI_LIVE_COMPACT_START: "12.5%" }), 10_000);
+  assert.equal(resolveStartTokens(20_000, { PI_LIVE_COMPACT_START: ".5%" }), 1000);
+  assert.equal(resolveStartTokens(200_000, { PI_LIVE_COMPACT_START: "120%" }), 48_000);
+  assert.equal(resolveStartTokens(200_000, { PI_LIVE_COMPACT_START: "20000" }), 20_000);
+  assert.equal(estimateTokens("ー".repeat(4000)), 6000);
+});
+
+test("requires an estimated benefit of at least 200 tokens", () => {
+  const cases = new Map();
+  for (let size = 1000; size < 3000 && cases.size < 2; size++) {
+    const text = "x".repeat(size);
+    const view = { toolName: "bash", toolCallId: "test", text, images: [], tokens: estimateTokens(text) };
+    const saved = view.tokens - estimateTokens(cardText(view));
+    if (saved === 199 || saved === 200) cases.set(saved, view);
+  }
+  assert.equal(cases.size, 2);
+  assert.equal(renderCut(cases.get(199)), null);
+  assert.equal(cases.get(200).tokens - renderCut(cases.get(200)).cardTokens, 200);
+});
+
+test("a normal read card does not extract source code as error messages", () => {
+  const source = ["// header", "x\n".repeat(2500), "catch (error) { /* source */ }", "y\n".repeat(2500)].join("\n");
+  const kept = ["one", "two", "three"].map((id) => round(id, "bash", "short"));
+  const [cut] = selectCuts(indexed([round("read", "read", source), ...kept]), { totalTokens: 48000 });
+  assert.match(cut.cardText, /含错误字样的行：\n无/);
+  assert.doesNotMatch(cut.cardText, /catch \(error\)/);
 });

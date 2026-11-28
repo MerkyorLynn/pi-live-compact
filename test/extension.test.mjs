@@ -249,3 +249,36 @@ test("cut telemetry provides metadata and estimates for each proposed edit", () 
     && event.turnIndex === 12 && event.backup === "exists" && event.version === "0.1.4"));
   assert.ok(cuts[0].tailTokens > cuts[1].tailTokens);
 });
+
+test("retaining zero rounds still protects current unread tool results", () => {
+  const { handlers, ctx } = setup();
+  const projection = [user("read-next"), ...round("old-1"), ...round("unread")];
+  const previous = process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+  process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = "0";
+  try {
+    const result = handlers.turn_end(boundary({ toolResultEntryIds: ["unread"], context: { contextEntries: projection } }), ctx);
+    assert.deepEqual(result.entries.map((entry) => entry.targetId), ["old-1"]);
+  } finally {
+    if (previous === undefined) delete process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+    else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = previous;
+  }
+});
+
+test("yields to an earlier compaction draft and skips a previously edited target", () => {
+  const { handlers, ctx } = setup();
+  const compaction = { type: "compaction", summary: "earlier", firstKeptEntryId: "old-3", tokensBefore: 20000 };
+  assert.equal(handlers.turn_end(boundary({ entries: [compaction] }), ctx), undefined);
+  const earlier = { type: "context_edit", targetId: "old-1", replacement: { content: [{ type: "text", text: "earlier" }] } };
+  const result = handlers.turn_end(boundary({ entries: [earlier] }), ctx);
+  assert.equal(result.entries[0], earlier);
+  assert.deepEqual(result.entries.slice(1).map((entry) => entry.targetId), ["old-2"]);
+});
+
+test("successful compaction skips the first eligible turn after abort and length stops", () => {
+  const { handlers, ctx } = setup();
+  handlers.session_compact({ reason: "threshold" }, ctx);
+  assert.equal(handlers.turn_end(boundary({ outcome: "aborted" }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary({ message: { stopReason: "length" } }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
+});

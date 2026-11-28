@@ -32,10 +32,11 @@ function tailEstimates(items, accepted) {
 }
 
 function sessionState(sessionId) {
-  return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, pending: [], missed: new Map(), excluded: new Set() };
+  return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
 }
 
 function evaluate(event, ctx, items, state, log) {
+  if (event.entries.some((entry) => entry.type === "compaction")) return { reason: "proposed_compaction" };
   const usage = ctx.getContextUsage?.();
   if (!items.length) return { reason: "empty_projection" };
   if (!usage || !Number.isFinite(usage.tokens) || !Number.isFinite(usage.contextWindow)) return { reason: "usage_unknown" };
@@ -45,7 +46,7 @@ function evaluate(event, ctx, items, state, log) {
   if (compacted && !items.some(({ message }) => message.role === "user")) {
     return { reason: "compacted_no_user", usage, startTokens };
   }
-  const excluded = new Set(state.excluded);
+  const excluded = new Set([...state.excluded, ...state.unread]);
   for (const entry of event.entries) {
     if (entry.type === "context_edit") excluded.add(entry.targetId);
   }
@@ -127,6 +128,7 @@ export default function piLiveCompact(pi) {
         log({ event: "shape_mismatch", reason: "tool_result_not_projected", boundary: kind });
         return;
       }
+      if (isTurn) state.unread = event.toolResultEntryIds;
       for (const targetId of state.pending) {
         const message = byId.get(targetId);
         if (message?.role === "toolResult" && isCard(message.content)) {
@@ -141,11 +143,12 @@ export default function piLiveCompact(pi) {
       state.pending = [];
 
       if (isTurn) {
-        const afterCompact = state.skipAfterCompact;
-        state.skipAfterCompact = false;
-        const reason = afterCompact ? "after_compact"
-          : event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
-            : event.message?.stopReason === "length" ? "stop_length" : undefined;
+        let reason = event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
+          : event.message?.stopReason === "length" ? "stop_length" : undefined;
+        if (!reason && state.skipAfterCompact) {
+          state.skipAfterCompact = false;
+          reason = "after_compact";
+        }
         if (reason) {
           log({ event: "turn", result: "skip", reason });
           return;
@@ -167,7 +170,7 @@ export default function piLiveCompact(pi) {
       for (const cut of accepted) {
         log({
           event: "cut", result: "proposed", boundary: kind, targetId: cut.targetId, toolName: cut.toolName,
-          originalTokens: cut.tokens, cardTokens: estimateTokens(cut.cardText), backup: cut.backup.status, tailTokens: tails.get(cut.index),
+          originalTokens: cut.tokens, cardTokens: cut.cardTokens, backup: cut.backup.status, tailTokens: tails.get(cut.index),
         });
       }
       state.pending = accepted.map((cut) => cut.targetId);
