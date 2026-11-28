@@ -1,62 +1,254 @@
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync, closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync,
+  mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { logEvent } from "./telemetry.mjs";
+
+export const RECALL_MAX_BYTES = 8 * 1024 * 1024;
+const META_MAX_BYTES = 64 * 1024;
+const VERSIONS = ["v3", "v2"];
+const KEY = /^[0-9a-f]{32}$/;
+const PRIVATE_MODES = process.platform !== "win32";
+
+class InvalidRecord extends Error {
+  constructor(reason = "invalid_record", toolCallId) {
+    super(reason);
+    this.toolCallId = toolCallId;
+  }
+}
 
 export function shadowRoot(env = process.env) {
   return env.PI_LIVE_COMPACT_SHADOW || join(homedir(), ".pi", "agent", "live-compact", "shadow");
 }
 
-export function sha256(text) {
-  return createHash("sha256").update(String(text)).digest("hex");
+export function sha256(value) {
+  return createHash("sha256").update(Buffer.isBuffer(value) ? value : String(value)).digest("hex");
 }
 
-export function rememberOriginal(cut, sessionId, root = shadowRoot()) {
-  const targetId = String(cut.targetId || cut.toolCallId || "");
-  if (!targetId) {
-    logEvent({ event: "shadow", result: "unavailable", reason: "missing_target" });
-    return "ok";
+function sessionKey(sessionId) {
+  return sha256(sessionId).slice(0, 32);
+}
+
+function targetKey(sessionId, targetId) {
+  return sha256(`${sessionId}\0${targetId}`).slice(0, 32);
+}
+
+function directoryInfo(path) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (info && !info.isDirectory()) throw new Error("unsafe_shadow_directory");
+  return info;
+}
+
+function makePrivateDirectory(path) {
+  if (!directoryInfo(path)) {
+    const created = mkdirSync(path, { recursive: true, mode: 0o700 });
+    if (created && PRIVATE_MODES) chmodSync(path, 0o700);
   }
-  if (!sessionId) {
-    logEvent({ event: "shadow", result: "unavailable", targetId, reason: "missing_session" });
-    return "ok";
-  }
-  const sessionKey = sha256(String(sessionId)).slice(0, 32);
-  const targetKey = sha256(`${sessionId}\0${targetId}`).slice(0, 32);
-  const dir = join(root, "v2", sessionKey);
-  const filePath = join(dir, `${targetKey}.json`);
-  const next = sha256(cut.text);
+  const info = directoryInfo(path);
+  if (!info || (PRIVATE_MODES && (info.mode & 0o777) !== 0o700)) throw new Error("unprotected_shadow_directory");
+}
+
+function sessionDirectory(root, version, key) {
+  const versionPath = join(root, version);
+  const path = join(versionPath, key);
+  if (directoryInfo(root) && directoryInfo(versionPath) && directoryInfo(path)) return path;
+}
+
+function readRegularFile(path, limit) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isFile() || info.size > limit) throw new InvalidRecord();
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (existsSync(filePath)) {
-      let prior;
-      try {
-        prior = JSON.parse(readFileSync(filePath, "utf8"));
-      } catch (error) {
-        logEvent({ event: "shadow", result: "mismatch", targetId, reason: `invalid_existing_record:${String(error?.message || error)}` });
-        return "mismatch";
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > limit) throw new InvalidRecord();
+    const bytes = readFileSync(fd);
+    if (bytes.length > limit) throw new InvalidRecord();
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseRecord(data, sessionId, key) {
+  let meta;
+  try {
+    meta = JSON.parse(data.toString("utf8"));
+  } catch {
+    throw new InvalidRecord();
+  }
+  if (typeof meta?.targetId !== "string" || targetKey(sessionId, meta.targetId) !== key
+    || !/^[0-9a-f]{64}$/.test(meta.sha256)) throw new InvalidRecord();
+  return meta;
+}
+
+export function* shadowRecords(sessionId, root = shadowRoot()) {
+  if (!sessionId) return;
+  const key = sessionKey(sessionId);
+  for (const version of VERSIONS) {
+    try {
+      const dir = sessionDirectory(root, version, key);
+      if (!dir) continue;
+      const suffix = version === "v3" ? ".meta.json" : ".json";
+      for (const name of readdirSync(dir).sort()) {
+        if (!name.endsWith(suffix)) continue;
+        const target = name.slice(0, -suffix.length);
+        if (KEY.test(target)) yield { dir, key: target, version };
       }
-      if (prior.targetId === targetId && prior.sha256 === next) return "ok";
-      if (prior.targetId === targetId && prior.sha256 !== next) {
-        logEvent({ event: "shadow", result: "mismatch", targetId });
-        return "mismatch";
-      }
-      logEvent({ event: "shadow", result: "unavailable", targetId, reason: "invalid_existing_record" });
-      return "mismatch";
+    } catch {
+      // An unreadable version directory does not obscure records in the other version.
     }
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({
+  }
+}
+
+export function readShadowRecord({ dir, key, version }, sessionId, { maxBytes = RECALL_MAX_BYTES, toolCallId } = {}) {
+  const legacy = version === "v2";
+  const file = join(dir, `${key}${legacy ? ".json" : ".meta.json"}`);
+  const data = readRegularFile(file, legacy ? maxBytes : Math.min(META_MAX_BYTES, maxBytes));
+  if (!data) return undefined;
+  const meta = parseRecord(data, sessionId, key);
+  if (toolCallId !== undefined && meta.toolCallId !== toolCallId) return undefined;
+  if (legacy && typeof meta.text !== "string") throw new InvalidRecord("invalid_record", meta.toolCallId);
+  const path = join(dir, `${key}.txt`);
+  const body = legacy ? Buffer.from(meta.text) : readRegularFile(path, maxBytes);
+  if (!body || (!legacy && meta.bytes !== body.length)) throw new InvalidRecord("bytes_mismatch", meta.toolCallId);
+  if (sha256(body) !== meta.sha256) throw new InvalidRecord("sha256_mismatch", meta.toolCallId);
+  const text = legacy ? meta.text : body.toString("utf8");
+  const lines = text.split("\n").length;
+  if (!legacy && lines !== meta.lines) throw new InvalidRecord("lines_mismatch", meta.toolCallId);
+  return { ...meta, text, lines, bytes: body.length, ...(legacy ? {} : { path }) };
+}
+
+function writeNewFile(path, data) {
+  const staging = `${path}.${randomUUID()}`;
+  const temp = `${staging}.tmp`;
+  try {
+    const fd = openSync(temp, "wx", 0o600);
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    // Publish the fsynced file with no replacement, even if a second process targets the same ID.
+    renameSync(temp, staging);
+    try {
+      linkSync(staging, path);
+      return true;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      return false;
+    }
+  } finally {
+    for (const path of [temp, staging]) {
+      try { rmSync(path, { force: true }); } catch { /* A later quota pass can reclaim this session. */ }
+    }
+  }
+}
+
+function shadowMaxBytes(env = process.env) {
+  const bytes = Number(env.PI_LIVE_COMPACT_SHADOW_MAX_MB) * 1024 * 1024;
+  return Number.isFinite(bytes) && bytes >= 1 ? Math.floor(bytes) : 512 * 1024 * 1024;
+}
+
+function pruneShadow(root, currentKey, maxBytes, turnIndex) {
+  const directories = [];
+  let totalBytes = 0;
+  try {
+    for (const version of VERSIONS) {
+      const folder = join(root, version);
+      if (!directoryInfo(folder)) continue;
+      for (const entry of readdirSync(folder, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !KEY.test(entry.name)) continue;
+        const path = join(folder, entry.name);
+        const info = directoryInfo(path);
+        if (!info) continue;
+        const bytes = readdirSync(path).reduce((sum, name) => {
+          const file = lstatSync(join(path, name), { throwIfNoEntry: false });
+          return sum + (file?.isFile() ? file.size : 0);
+        }, 0);
+        totalBytes += bytes;
+        if (entry.name !== currentKey) directories.push({ path, info, bytes });
+      }
+    }
+    for (const { path, info, bytes } of directories.sort((a, b) => a.info.mtimeMs - b.info.mtimeMs)) {
+      if (totalBytes <= maxBytes) break;
+      try {
+        const now = directoryInfo(path);
+        if (!now || now.ino !== info.ino || now.mtimeMs !== info.mtimeMs) continue;
+        rmSync(path, { recursive: true, force: true });
+        totalBytes -= bytes;
+        logEvent({ event: "shadow_eviction", result: "removed", bytes, totalBytes, turnIndex });
+      } catch {
+        logEvent({ event: "shadow_eviction", result: "failed", turnIndex });
+      }
+    }
+    if (totalBytes > maxBytes) logEvent({ event: "shadow_eviction", result: "over_limit", totalBytes, maxBytes, turnIndex });
+  } catch {
+    logEvent({ event: "shadow_eviction", result: "failed", turnIndex });
+  }
+}
+
+export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnIndex } = {}) {
+  const targetId = String(cut.targetId || cut.toolCallId || "");
+  function unavailable(status, reason) {
+    logEvent({ event: "shadow", result: status, targetId, reason, turnIndex });
+    return { status };
+  }
+  if (!targetId || !sessionId) return unavailable("unavailable", !targetId ? "missing_target" : "missing_session");
+
+  const base = resolve(root);
+  const session = sessionKey(sessionId);
+  const key = targetKey(sessionId, targetId);
+  const body = Buffer.from(cut.text);
+  const checksum = sha256(body);
+  try {
+    makePrivateDirectory(base);
+    const folder = join(base, "v3");
+    makePrivateDirectory(folder);
+    const dir = join(folder, session);
+    makePrivateDirectory(dir);
+    const ref = { dir, key, version: "v3" };
+    const maxBytes = Math.max(META_MAX_BYTES, body.length);
+    const prior = readShadowRecord(ref, sessionId, { maxBytes });
+    if (prior) {
+      if (prior.sha256 !== checksum) throw new InvalidRecord("changed_body");
+      return { status: "exists", path: prior.path };
+    }
+
+    const oldDir = sessionDirectory(base, "v2", session);
+    if (oldDir) {
+      const old = readShadowRecord({ dir: oldDir, key, version: "v2" }, sessionId, {
+        maxBytes: Math.max(RECALL_MAX_BYTES, body.length * 6 + META_MAX_BYTES),
+      });
+      if (old && old.sha256 !== checksum) throw new InvalidRecord("changed_body");
+    }
+
+    const path = join(dir, `${key}.txt`);
+    const metaPath = join(dir, `${key}.meta.json`);
+    if (!writeNewFile(path, body)) {
+      const existing = readRegularFile(path, body.length);
+      if (!existing || sha256(existing) !== checksum) throw new InvalidRecord("changed_body");
+    }
+    const meta = {
       targetId,
-      toolName: cut.toolName,
-      toolCallId: cut.toolCallId,
-      sha256: next,
-      text: cut.text,
-    }), { mode: 0o600, flag: "wx" });
-    renameSync(tmpPath, filePath);
-    return "ok";
+      toolCallId: cut.toolCallId || "",
+      toolName: cut.toolName || "",
+      sha256: checksum,
+      bytes: body.length,
+      lines: cut.text.split("\n").length,
+      ts: new Date().toISOString(),
+      ...(typeof cut.fullOutputPath === "string" && cut.fullOutputPath.length <= 4096 ? { fullOutputPath: cut.fullOutputPath } : {}),
+    };
+    const stored = writeNewFile(metaPath, JSON.stringify(meta));
+    if (!stored && readShadowRecord(ref, sessionId, { maxBytes })?.sha256 !== checksum) throw new InvalidRecord("changed_body");
+    pruneShadow(base, session, shadowMaxBytes(), turnIndex);
+    return { status: stored ? "stored" : "exists", path };
   } catch (error) {
-    logEvent({ event: "shadow", result: "unavailable", targetId, reason: String(error?.message || error) });
-    return "ok";
+    if (error instanceof InvalidRecord) return unavailable("mismatch", error.message);
+    return unavailable("unavailable", error.code || "storage_error");
   }
 }

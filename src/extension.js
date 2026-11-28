@@ -1,126 +1,167 @@
-import { selectCuts, applyShadowGate, BIG_GATE, resolveStartTokens, shouldDrain } from "./plan.mjs";
-import { rememberOriginal } from "./shadow.mjs";
+import { applyShadowGate, estimateTokens, isCard, renderCut, resolveStartTokens, selectCuts, textOf } from "./plan.mjs";
+import { createRecallTool } from "./recall.mjs";
+import { rememberOriginal, shadowRoot } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
-function itemsFromProjection(projection) {
-  if (!projection || !Array.isArray(projection.entries)) return [];
-  let index = 0;
-  return projection.entries.flatMap((entry) => {
-    const messages = Array.isArray(entry.messages)
-      ? entry.messages
-      : entry.message
-        ? [entry.message]
-        : [];
+function itemsFromProjection(entries) {
+  const items = [];
+  for (const entry of entries) {
     const sourceId = entry.sourceEntry?.id || entry.sourceId;
-    return messages.filter(Boolean).map((message) => ({
-      index: index++,
-      sourceId,
-      message,
-    }));
-  });
-}
-
-function projectionHasCompaction(projection) {
-  return Array.isArray(projection?.entries) && projection.entries.some((entry) => (
-    entry.sourceEntry?.type === "compaction"
-    || entry.sourceEntry?.type === "compactionSummary"
-    || entry.sourceEntry?.type === "branch_summary"
-    || entry.message?.role === "compactionSummary"
-    || entry.message?.role === "branchSummary"
-    || (Array.isArray(entry.messages) && entry.messages.some((message) => message?.role === "compactionSummary" || message?.role === "branchSummary"))
-  ));
-}
-
-function usageOf(ctx) {
-  const usage = ctx.getContextUsage?.();
-  if (!usage || !Number.isFinite(usage.tokens) || !Number.isFinite(usage.contextWindow)) return null;
-  return usage;
-}
-
-function cutsFor(event, ctx) {
-  const projection = Array.isArray(event?.context?.contextEntries)
-    ? { entries: event.context.contextEntries }
-    : ctx.sessionManager?.buildSessionProjection?.();
-  const entries = itemsFromProjection(projection);
-  if (!entries.length) return { accepted: [], candidates: 0, reason: "empty_projection" };
-  const usage = usageOf(ctx);
-  if (!usage) return { accepted: [], candidates: 0, reason: "usage_unknown" };
-  const startTokens = resolveStartTokens(usage.contextWindow);
-  if (!shouldDrain(usage.tokens, false, startTokens)) return { accepted: [], candidates: 0, reason: "below_start" };
-  const compacted = projectionHasCompaction(projection);
-  if (compacted && !entries.some((entry) => entry.message?.role === "user")) {
-    return { accepted: [], candidates: 0, usage, startTokens, reason: "compacted_no_user" };
+    const messages = Array.isArray(entry.messages) ? entry.messages : [entry.message];
+    for (const message of messages) {
+      if (message) items.push({ index: items.length, sourceId, message });
+    }
   }
-  const candidates = selectCuts(entries, {
-    totalTokens: usage.tokens,
-    drain: true,
-    startTokens,
-    bigGate: Number.isFinite(usage.contextWindow) ? Infinity : BIG_GATE,
-    compacted,
+  return items;
+}
+
+function projectionHasCompaction(entries, items) {
+  return entries.some(({ sourceEntry }) => sourceEntry?.type === "compaction" || sourceEntry?.type === "branch_summary")
+    || items.some(({ message }) => message.role === "compactionSummary" || message.role === "branchSummary");
+}
+
+function tailEstimates(items, accepted) {
+  const cards = new Map(accepted.map((cut) => [cut.index, cut.cardText]));
+  const tails = new Map();
+  let tokens = 0;
+  for (let index = items.length - 1; index >= accepted[0].index; index--) {
+    if (cards.has(index)) tails.set(index, tokens);
+    tokens += estimateTokens(cards.get(index) ?? textOf(items[index].message.content));
+  }
+  return tails;
+}
+
+function sessionState(sessionId) {
+  return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, pending: [], missed: new Map(), excluded: new Set() };
+}
+
+function evaluate(event, ctx, items, state, log) {
+  const usage = ctx.getContextUsage?.();
+  if (!items.length) return { reason: "empty_projection" };
+  if (!usage || !Number.isFinite(usage.tokens) || !Number.isFinite(usage.contextWindow)) return { reason: "usage_unknown" };
+  const startTokens = resolveStartTokens(usage.contextWindow);
+  if (usage.tokens < startTokens) return { reason: "below_start", usage, startTokens };
+  const compacted = projectionHasCompaction(event.context.contextEntries, items);
+  if (compacted && !items.some(({ message }) => message.role === "user")) {
+    return { reason: "compacted_no_user", usage, startTokens };
+  }
+  const excluded = new Set(state.excluded);
+  for (const entry of event.entries) {
+    if (entry.type === "context_edit") excluded.add(entry.targetId);
+  }
+  const candidates = selectCuts(items, {
+    totalTokens: usage.tokens, startTokens, bigGate: Infinity, compacted, excluded,
   });
-  const sessionId = ctx.sessionManager?.getSessionId?.();
   const persisted = ctx.sessionManager?.isPersisted?.() !== false;
-  if (!persisted) logEvent({ event: "shadow", result: "skip", reason: "session_not_persisted" });
-  const accepted = applyShadowGate(candidates, (cut) => persisted
-    ? rememberOriginal(cut, sessionId)
-    : "ok");
-  return { accepted, candidates: candidates.length, usage, startTokens, reason: "evaluated" };
+  if (!persisted && candidates.length) log({ event: "shadow", result: "skip", reason: "session_not_persisted" });
+  const root = shadowRoot();
+  const accepted = applyShadowGate(candidates, (cut) => {
+    const backup = persisted
+      ? rememberOriginal(cut, state.sessionId, root, { turnIndex: state.turnIndex })
+      : { status: "unavailable" };
+    if (backup.status === "mismatch") state.excluded.add(cut.targetId);
+    return backup;
+  }).flatMap((cut) => {
+    const finished = cut.backup.path ? renderCut(cut, cut.backup.path) : cut;
+    return finished ? [finished] : [];
+  });
+  return { reason: "evaluated", usage, startTokens, candidates: candidates.length, accepted };
 }
 
 export default function piLiveCompact(pi) {
-  let skipAfterCompact = false;
-  pi.on("session_start", () => {
-    skipAfterCompact = false;
+  let state = sessionState();
+  const log = (event) => logEvent({ turnIndex: state.turnIndex, ...event });
+  pi.on("session_start", (_event, ctx) => {
+    state = sessionState(ctx?.sessionManager?.getSessionId?.());
   });
   pi.on("session_compact", (event) => {
-    skipAfterCompact = true;
-    logEvent({ event: "compact", reason: event?.reason || "unknown", willRetry: event?.willRetry === true });
+    state.skipAfterCompact = true;
+    log({ event: "compact", reason: event?.reason || "unknown", willRetry: event?.willRetry === true });
   });
   pi.on("session_compact_failed", (event) => {
-    skipAfterCompact = true;
-    logEvent({ event: "compact_failed", reason: event?.reason || "unknown", aborted: event?.aborted === true, willRetry: event?.willRetry === true, error: String(event?.errorMessage || "").slice(0, 500) });
+    log({ event: "compact_failed", reason: event?.reason || "unknown", aborted: event?.aborted === true,
+      willRetry: event?.willRetry === true, error: String(event?.errorMessage || "").slice(0, 500) });
   });
-  pi.on("turn_end", (event, ctx) => {
+
+  function boundary(event, ctx, kind) {
     try {
-      if (skipAfterCompact) {
-        skipAfterCompact = false;
-        logEvent({ event: "turn", result: "skip", reason: "after_compact" });
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      if (state.sessionId === undefined) state.sessionId = sessionId;
+      else if (state.sessionId !== sessionId) state = sessionState(sessionId);
+      if (state.unsupported) return;
+      if (Number.isInteger(event?.turnIndex)) state.turnIndex = event.turnIndex;
+      const isTurn = kind === "turn";
+      const projection = event?.context?.contextEntries;
+      if (!Array.isArray(event?.entries) || !Array.isArray(projection)
+        || (isTurn && !Array.isArray(event.toolResultEntryIds))) {
+        state.unsupported = true;
+        log({ event: "unsupported_host", reason: "missing_boundary_fields", boundary: kind });
         return;
       }
-      if (event?.outcome && event.outcome !== "completed") {
-        logEvent({ event: "turn", result: "skip", reason: `outcome_${event.outcome}` });
+
+      const items = itemsFromProjection(projection);
+      const byId = new Map(items.map((item) => [item.sourceId, item.message]));
+      if (isTurn && event.toolResultEntryIds.some((id) => !projection.some((entry) => (entry.sourceEntry?.id || entry.sourceId) === id))) {
+        log({ event: "shape_mismatch", reason: "tool_result_not_projected", boundary: kind });
         return;
       }
-      if (event?.message?.stopReason === "length") {
-        logEvent({ event: "turn", result: "skip", reason: "stop_length" });
+      for (const targetId of state.pending) {
+        const message = byId.get(targetId);
+        if (message?.role === "toolResult" && isCard(message.content)) {
+          state.missed.delete(targetId);
+          continue;
+        }
+        const attempts = (state.missed.get(targetId) ?? 0) + 1;
+        state.missed.set(targetId, attempts);
+        if (attempts >= 3) state.excluded.add(targetId);
+        log({ event: "edit_not_applied", targetId, attempts, blacklisted: attempts >= 3 });
+      }
+      state.pending = [];
+
+      if (isTurn) {
+        const afterCompact = state.skipAfterCompact;
+        state.skipAfterCompact = false;
+        const reason = afterCompact ? "after_compact"
+          : event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
+            : event.message?.stopReason === "length" ? "stop_length" : undefined;
+        if (reason) {
+          log({ event: "turn", result: "skip", reason });
+          return;
+        }
+      } else if (event.outcome === "aborted") {
         return;
       }
-      const result = cutsFor(event, ctx);
-      const usage = result.usage;
-      logEvent({
-        event: "turn",
-        result: result.reason,
-        reason: result.reason,
-        tokens: usage?.tokens ?? null,
-        contextWindow: usage?.contextWindow ?? null,
-        startTokens: result.startTokens ?? null,
-        candidates: result.candidates,
-        accepted: result.accepted.length,
+
+      const started = performance.now();
+      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log);
+      const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
+      log({
+        event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
+        startTokens: startTokens ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
+        elapsedMs: performance.now() - started,
       });
-      if (!result.accepted.length) return;
+      if (!accepted.length) return;
+
+      for (const cut of accepted) {
+        log({
+          event: "cut", result: "proposed", boundary: kind, targetId: cut.targetId, toolName: cut.toolName,
+          originalTokens: cut.tokens, cardTokens: estimateTokens(cut.cardText), backup: cut.backup.status, tailTokens: tails.get(cut.index),
+        });
+      }
+      state.pending = accepted.map((cut) => cut.targetId);
       return {
-        entries: [
-          ...(event.entries || []),
-          ...result.accepted.map((cut) => ({
-            type: "context_edit",
-            targetId: cut.targetId,
-            replacement: { content: cut.replacementContent ?? cut.cardText },
-          })),
-        ],
+        entries: [...event.entries, ...accepted.map((cut) => ({
+          type: "context_edit", targetId: cut.targetId, replacement: { content: cut.replacementContent },
+        }))],
       };
     } catch (error) {
-      logEvent({ event: "error", error: String(error?.stack || error) });
-      return;
+      log({ event: "error", boundary: kind, error: error?.code || error?.name || "unknown" });
     }
-  });
+  }
+
+  pi.on("turn_end", (event, ctx) => boundary(event, ctx, "turn"));
+  if (process.env.PI_LIVE_COMPACT_SETTLE_SWEEP === "1") {
+    pi.on("agent_before_settle", (event, ctx) => boundary(event, ctx, "settle"));
+  }
+  if (process.env.PI_LIVE_COMPACT_RECALL === "1") pi.registerTool(createRecallTool());
 }
