@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { readShadowRecord, rememberOriginal, sha256, shadowRecords } from "../src/shadow.mjs";
+import { pinShadowSession, readShadowRecord, rememberOriginal, sha256, shadowRecords } from "../src/shadow.mjs";
 
 function cut(targetId, text = "body") {
   return { targetId, toolCallId: targetId, toolName: "bash", text };
@@ -111,4 +111,35 @@ test("a writer killed after fsync and before rename publishes no partial body an
   const saved = rememberOriginal(cut("same", "complete body"), "session", root);
   assert.equal(saved.status, "stored");
   assert.equal(readFileSync(saved.path, "utf8"), "complete body");
+});
+
+test("a writer in another process cannot evict an active session", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-lc-shadow-active-"));
+  const release = pinShadowSession("active", root);
+  assert.equal(typeof release, "function");
+  const first = rememberOriginal(cut("first", "a".repeat(1024)), "active", root);
+  try {
+    const source = `
+      import { rememberOriginal } from ${JSON.stringify(new URL("../src/shadow.mjs", import.meta.url).href)};
+      const result = rememberOriginal({ targetId: "second", text: "b".repeat(1024) }, "other-process", process.argv[1]);
+      console.log(result.status);
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, root], {
+      encoding: "utf8", timeout: 5000, env: { ...process.env, PI_LIVE_COMPACT_SHADOW_MAX_MB: "0.0015" },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout.trim(), "stored");
+    assert.equal(readFileSync(first.path, "utf8"), "a".repeat(1024));
+  } finally {
+    release();
+  }
+  const previous = process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB;
+  process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB = "0.0015";
+  try {
+    assert.equal(rememberOriginal(cut("third", "c".repeat(1024)), "later", root).status, "stored");
+    assert.equal(existsSync(first.path), false);
+  } finally {
+    if (previous === undefined) delete process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB;
+    else process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB = previous;
+  }
 });

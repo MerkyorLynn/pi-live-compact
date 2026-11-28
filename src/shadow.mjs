@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync, closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync,
+  chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync,
   mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -11,6 +11,7 @@ export const RECALL_MAX_BYTES = 8 * 1024 * 1024;
 const META_MAX_BYTES = 64 * 1024;
 const VERSIONS = ["v3", "v2"];
 const KEY = /^[0-9a-f]{32}$/;
+const ACTIVITY_MARKER = /^([0-9a-f]{32})\.(pin|evict)\.([1-9]\d{0,9})\.[0-9a-f-]{36}$/;
 const PRIVATE_MODES = process.platform !== "win32";
 
 class InvalidRecord extends Error {
@@ -49,6 +50,53 @@ function makePrivateDirectory(path) {
   }
   const info = directoryInfo(path);
   if (!info || (PRIVATE_MODES && (info.mode & 0o777) !== 0o700)) throw new Error("unprotected_shadow_directory");
+}
+
+function activityMarker(dir, key, kind) {
+  const marker = join(dir, `${key}.${kind}.${process.pid}.${randomUUID()}`);
+  writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+  return () => {
+    try { rmSync(marker, { force: true }); } catch { /* An unreadable marker remains conservative. */ }
+  };
+}
+
+function activeKeys(dir, kind, key) {
+  const keys = new Set();
+  for (const name of readdirSync(dir)) {
+    const match = ACTIVITY_MARKER.exec(name);
+    if (!match || match[2] !== kind || (key && match[1] !== key)) continue;
+    const pid = Number(match[3]);
+    if (pid > 0x7fffffff) continue;
+    try {
+      if (pid !== process.pid) process.kill(pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") {
+        rmSync(join(dir, name), { force: true });
+        continue;
+      }
+    }
+    keys.add(match[1]);
+  }
+  return keys;
+}
+
+export function pinShadowSession(sessionId, root = shadowRoot()) {
+  if (!sessionId) return undefined;
+  let release;
+  try {
+    const base = resolve(root);
+    makePrivateDirectory(base);
+    const dir = join(base, ".active");
+    makePrivateDirectory(dir);
+    const key = sessionKey(sessionId);
+    release = activityMarker(dir, key, "pin");
+    // A new session pins before it checks for eviction, so either it sees the
+    // evictor or the evictor sees this live session before removing files.
+    if (!activeKeys(dir, "evict", key).size) return release;
+  } catch {
+    // Storage may be unavailable or an eviction may be finishing.
+  }
+  release?.();
 }
 
 function sessionDirectory(root, version, key) {
@@ -128,6 +176,7 @@ function writeNewFile(path, data) {
   try {
     const fd = openSync(temp, "wx", 0o600);
     try {
+      if (PRIVATE_MODES && (fstatSync(fd).mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
       writeFileSync(fd, data);
       fsyncSync(fd);
     } finally {
@@ -171,12 +220,20 @@ function pruneShadow(root, currentKey, maxBytes, turnIndex) {
           return sum + (file?.isFile() ? file.size : 0);
         }, 0);
         totalBytes += bytes;
-        if (entry.name !== currentKey) directories.push({ path, info, bytes });
+        if (entry.name !== currentKey) directories.push({ path, key: entry.name, info, bytes });
       }
     }
-    for (const { path, info, bytes } of directories.sort((a, b) => a.info.mtimeMs - b.info.mtimeMs)) {
+    if (totalBytes <= maxBytes) return;
+    const activityDir = join(root, ".active");
+    makePrivateDirectory(activityDir);
+    const pinned = activeKeys(activityDir, "pin");
+    for (const { path, key, info, bytes } of directories.sort((a, b) => a.info.mtimeMs - b.info.mtimeMs)) {
       if (totalBytes <= maxBytes) break;
+      if (pinned.has(key)) continue;
+      let release;
       try {
+        release = activityMarker(activityDir, key, "evict");
+        if (activeKeys(activityDir, "pin", key).size) continue;
         const now = directoryInfo(path);
         if (!now || now.ino !== info.ino || now.mtimeMs !== info.mtimeMs) continue;
         rmSync(path, { recursive: true, force: true });
@@ -184,6 +241,8 @@ function pruneShadow(root, currentKey, maxBytes, turnIndex) {
         logEvent({ event: "shadow_eviction", result: "removed", bytes, totalBytes, turnIndex });
       } catch {
         logEvent({ event: "shadow_eviction", result: "failed", turnIndex });
+      } finally {
+        release?.();
       }
     }
     if (totalBytes > maxBytes) logEvent({ event: "shadow_eviction", result: "over_limit", totalBytes, maxBytes, turnIndex });

@@ -68,6 +68,9 @@ test("recall reads v2 and skips a raw output larger than 8 MiB", () => {
 test("the active and rotated logs remain bounded and private", () => {
   const file = join(root(), "events.jsonl");
   const env = { PI_LIVE_COMPACT_LOG: file, PI_LIVE_COMPACT_LOG_MAX_KB: "0.5" };
+  writeFileSync(file, "x".repeat(450), { mode: 0o644 });
+  logEvent({ event: "test" }, env);
+  if (process.platform !== "win32") assert.equal(statSync(file + ".1").mode & 0o777, 0o600);
   for (let turnIndex = 0; turnIndex < 12; turnIndex++) logEvent({ event: "test", turnIndex }, env);
   for (const path of [file, file + ".1"]) {
     assert.ok(existsSync(path));

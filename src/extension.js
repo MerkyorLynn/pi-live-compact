@@ -1,6 +1,6 @@
 import { applyShadowGate, estimateTokens, isCard, renderCut, resolveStartTokens, selectCuts, textOf } from "./plan.mjs";
 import { createRecallTool } from "./recall.mjs";
-import { rememberOriginal, shadowRoot } from "./shadow.mjs";
+import { pinShadowSession, rememberOriginal, shadowRoot } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
 function itemsFromProjection(entries) {
@@ -53,11 +53,12 @@ function evaluate(event, ctx, items, state, log) {
     totalTokens: usage.tokens, startTokens, bigGate: Infinity, compacted, excluded,
   });
   const persisted = ctx.sessionManager?.isPersisted?.() !== false;
-  if (!persisted && candidates.length) log({ event: "shadow", result: "skip", reason: "session_not_persisted" });
-  const root = shadowRoot();
+  if (!state.releaseShadow && candidates.length) {
+    log({ event: "shadow", result: "unavailable", reason: persisted ? "session_not_pinned" : "session_not_persisted" });
+  }
   const accepted = applyShadowGate(candidates, (cut) => {
-    const backup = persisted
-      ? rememberOriginal(cut, state.sessionId, root, { turnIndex: state.turnIndex })
+    const backup = state.releaseShadow
+      ? rememberOriginal(cut, state.sessionId, state.shadowPath, { turnIndex: state.turnIndex })
       : { status: "unavailable" };
     if (backup.status === "mismatch") state.excluded.add(cut.targetId);
     return backup;
@@ -71,9 +72,29 @@ function evaluate(event, ctx, items, state, log) {
 export default function piLiveCompact(pi) {
   let state = sessionState();
   const log = (event) => logEvent({ turnIndex: state.turnIndex, ...event });
+
+  function switchSession(sessionId) {
+    state.releaseShadow?.();
+    state = sessionState(sessionId);
+  }
+
+  function pinCurrentSession(ctx) {
+    const path = shadowRoot();
+    if (state.shadowPath !== path || ctx?.sessionManager?.isPersisted?.() === false) {
+      state.releaseShadow?.();
+      state.releaseShadow = undefined;
+      state.shadowPath = path;
+    }
+    if (ctx?.sessionManager?.isPersisted?.() !== false) {
+      state.releaseShadow ??= pinShadowSession(state.sessionId, path);
+    }
+  }
+
   pi.on("session_start", (_event, ctx) => {
-    state = sessionState(ctx?.sessionManager?.getSessionId?.());
+    switchSession(ctx?.sessionManager?.getSessionId?.());
+    pinCurrentSession(ctx);
   });
+  pi.on("session_shutdown", () => switchSession());
   pi.on("session_compact", (event) => {
     state.skipAfterCompact = true;
     log({ event: "compact", reason: event?.reason || "unknown", willRetry: event?.willRetry === true });
@@ -87,7 +108,7 @@ export default function piLiveCompact(pi) {
     try {
       const sessionId = ctx.sessionManager?.getSessionId?.();
       if (state.sessionId === undefined) state.sessionId = sessionId;
-      else if (state.sessionId !== sessionId) state = sessionState(sessionId);
+      else if (state.sessionId !== sessionId) switchSession(sessionId);
       if (state.unsupported) return;
       if (Number.isInteger(event?.turnIndex)) state.turnIndex = event.turnIndex;
       const isTurn = kind === "turn";
@@ -98,6 +119,7 @@ export default function piLiveCompact(pi) {
         log({ event: "unsupported_host", reason: "missing_boundary_fields", boundary: kind });
         return;
       }
+      pinCurrentSession(ctx);
 
       const items = itemsFromProjection(projection);
       const byId = new Map(items.map((item) => [item.sourceId, item.message]));
