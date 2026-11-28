@@ -41,7 +41,7 @@ function contextEntries() {
 
 function setup() {
   const handlers = {};
-  piLiveCompact({ on(name, handler) { handlers[name] = handler; } });
+  piLiveCompact({ on(name, handler) { handlers[name] = handler; }, registerTool() {} });
   const ctx = {
     getContextUsage: () => ({ tokens: 20000, contextWindow: 200000 }),
     sessionManager: {
@@ -58,6 +58,7 @@ test("uses the boundary projection and returns a context edit", async () => {
     outcome: "completed",
     message: { stopReason: "toolUse" },
     entries: [],
+    toolResultEntryIds: ["current-1"],
     context: { contextEntries: contextEntries() },
   }, ctx);
   assert.equal(result.entries.length, 2);
@@ -71,6 +72,7 @@ test("fails closed when usage is unknown", async () => {
     outcome: "completed",
     message: { stopReason: "toolUse" },
     entries: [],
+    toolResultEntryIds: ["current-1"],
     context: { contextEntries: contextEntries() },
   }, { ...ctx, getContextUsage: () => ({ tokens: null, contextWindow: 200000 }) });
   assert.equal(result, undefined);
@@ -79,9 +81,9 @@ test("fails closed when usage is unknown", async () => {
 test("skips the turn after native compaction and length stops", async () => {
   const { handlers, ctx } = setup();
   await handlers.session_compact({ reason: "threshold", willRetry: false }, ctx);
-  const afterCompact = await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], context: { contextEntries: contextEntries() } }, ctx);
+  const afterCompact = await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() } }, ctx);
   assert.equal(afterCompact, undefined);
-  const length = await handlers.turn_end({ outcome: "completed", message: { stopReason: "length" }, entries: [], context: { contextEntries: contextEntries() } }, ctx);
+  const length = await handlers.turn_end({ outcome: "completed", message: { stopReason: "length" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() } }, ctx);
   assert.equal(length, undefined);
 });
 
@@ -92,9 +94,9 @@ test("keeps skipping a split-turn projection until a new user message", async ()
     ...contextEntries().filter((entry) => entry.messages?.[0]?.role !== "user"),
   ];
   await handlers.session_compact({ reason: "threshold", willRetry: false }, ctx);
-  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], context: { contextEntries: noUser } }, ctx), undefined);
-  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], context: { contextEntries: noUser } }, ctx), undefined);
-  const resumed = await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], context: { contextEntries: contextEntries() } }, ctx);
+  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
+  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
+  const resumed = await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() } }, ctx);
   assert.ok(resumed?.entries?.length);
 });
 
@@ -105,8 +107,8 @@ test("does not leave compaction state stuck after an error turn", async () => {
     ...contextEntries().filter((entry) => entry.messages?.[0]?.role !== "user"),
   ];
   await handlers.session_compact({ reason: "threshold", willRetry: false }, ctx);
-  assert.equal(await handlers.turn_end({ outcome: "error", message: { stopReason: "error" }, entries: [], context: { contextEntries: noUser } }, ctx), undefined);
-  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], context: { contextEntries: noUser } }, ctx), undefined);
+  assert.equal(await handlers.turn_end({ outcome: "error", message: { stopReason: "error" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
+  assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
 });
 
 test("writes bounded telemetry without affecting the handler", async () => {
@@ -116,7 +118,7 @@ test("writes bounded telemetry without affecting the handler", async () => {
   assert.ok(events.some((event) => event.reason === "after_compact"));
   assert.ok(events.some((event) => event.reason === "compacted_no_user"));
   const { handlers, ctx } = setup();
-  await handlers.turn_end({ outcome: "completed", message: { stopReason: "length" }, entries: [], context: { contextEntries: contextEntries() } }, ctx);
+  await handlers.turn_end({ outcome: "completed", message: { stopReason: "length" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() } }, ctx);
   await handlers.session_compact_failed({ reason: "overflow", errorMessage: "test failure", aborted: false, willRetry: false }, ctx);
   const updated = readFileSync(process.env.PI_LIVE_COMPACT_LOG, "utf8").trim().split("\n").map(JSON.parse);
   assert.ok(updated.some((event) => event.reason === "stop_length"));
@@ -133,6 +135,7 @@ test("does not persist shadow plaintext for an in-memory session", async () => {
       outcome: "completed",
       message: { stopReason: "toolUse" },
       entries: [],
+      toolResultEntryIds: ["current-1"],
       context: { contextEntries: contextEntries() },
     }, {
       ...ctx,
@@ -147,4 +150,136 @@ test("does not persist shadow plaintext for an in-memory session", async () => {
     else process.env.PI_LIVE_COMPACT_SHADOW = previousShadow;
   }
   assert.equal(existsSync(join(privacyRoot, "v2")), false);
+  assert.equal(existsSync(join(privacyRoot, "v3")), false);
+});
+
+function boundary(overrides = {}) {
+  return {
+    outcome: "completed", turnIndex: 1, message: { stopReason: "toolUse" },
+    entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() }, ...overrides,
+  };
+}
+
+function loggedEvents() {
+  return readFileSync(process.env.PI_LIVE_COMPACT_LOG, "utf8").trim().split("\n").map(JSON.parse);
+}
+
+test("logs unsupported_host once and disables the unsupported session", () => {
+  const { handlers, ctx } = setup();
+  const count = () => loggedEvents().filter((event) => event.event === "unsupported_host").length;
+  const before = count();
+  assert.equal(handlers.turn_end(boundary({ toolResultEntryIds: undefined }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+  assert.equal(count(), before + 1);
+  handlers.session_start({}, ctx);
+  assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
+});
+
+test("preserves earlier proposals and blacklists edits discarded at three consecutive boundaries", () => {
+  const { handlers, ctx } = setup();
+  const earlier = { type: "custom_message", customType: "fixture", content: "earlier proposal", display: false };
+  for (let turnIndex = 1; turnIndex <= 3; turnIndex++) {
+    const { entries } = handlers.turn_end(boundary({ turnIndex, entries: [earlier] }), ctx);
+    assert.equal(entries[0], earlier);
+    assert.deepEqual(entries.slice(1).map((edit) => edit.targetId), ["old-1", "old-2"]);
+    assert.ok(entries.slice(1).every((edit) => Array.isArray(edit.replacement.content)));
+  }
+  assert.equal(handlers.turn_end(boundary({ turnIndex: 4 }), ctx), undefined);
+  assert.deepEqual(loggedEvents().filter((event) => event.event === "edit_not_applied" && event.targetId === "old-1")
+    .map(({ attempts, blacklisted }) => [attempts, blacklisted]), [[1, false], [2, false], [3, true]]);
+});
+
+test("does not skip a turn after failed compaction", () => {
+  for (const aborted of [false, true]) {
+    for (const willRetry of [false, true]) {
+      const { handlers, ctx } = setup();
+      handlers.session_compact_failed({ reason: "overflow", aborted, willRetry }, ctx);
+      assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
+    }
+  }
+});
+
+test("strict backup mode stops unavailable cuts", () => {
+  const { handlers, ctx } = setup();
+  ctx.sessionManager.isPersisted = () => false;
+  process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP = "1";
+  try {
+    assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+  } finally {
+    delete process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+  }
+});
+
+test("settle sweep and recall are opt-in and settle returns only entries", () => {
+  const tools = [];
+  const handlers = {};
+  const api = { on(name, handler) { handlers[name] = handler; }, registerTool(tool) { tools.push(tool); } };
+  piLiveCompact(api);
+  assert.equal(handlers.agent_before_settle, undefined);
+  assert.equal(tools.length, 0);
+  process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = "1";
+  process.env.PI_LIVE_COMPACT_RECALL = "1";
+  try {
+    piLiveCompact(api);
+    const { ctx } = setup();
+    const missed = boundary({ message: { stopReason: "length" } });
+    assert.equal(handlers.turn_end(missed, ctx), undefined);
+    const { context, entries } = missed;
+    const result = handlers.agent_before_settle({ context, entries, outcome: "completed" }, ctx);
+    assert.deepEqual(Object.keys(result), ["entries"]);
+    const replacements = new Map(result.entries.map((edit) => [edit.targetId, edit.replacement.content]));
+    const applied = context.contextEntries.map((entry) => replacements.has(entry.sourceEntry.id)
+      ? { ...entry, messages: [{ ...entry.messages[0], content: replacements.get(entry.sourceEntry.id) }] }
+      : entry);
+    assert.equal(handlers.agent_before_settle({ context: { contextEntries: applied }, entries, outcome: "completed" }, ctx), undefined);
+    assert.equal(tools[0].name, "live_compact_recall");
+  } finally {
+    delete process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
+    delete process.env.PI_LIVE_COMPACT_RECALL;
+  }
+});
+
+test("cut telemetry provides metadata and estimates for each proposed edit", () => {
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const { handlers, ctx } = setup();
+  const before = loggedEvents().length;
+  handlers.turn_end(boundary({ turnIndex: 12 }), ctx);
+  const cuts = loggedEvents().slice(before).filter((event) => event.event === "cut");
+  assert.equal(cuts.length, 2);
+  assert.ok(cuts.every((event) => event.originalTokens > event.cardTokens && event.tailTokens > 0
+    && event.turnIndex === 12 && event.backup === "exists" && event.version === version));
+  assert.ok(cuts[0].tailTokens > cuts[1].tailTokens);
+});
+
+test("retaining zero rounds still protects current unread tool results", () => {
+  const { handlers, ctx } = setup();
+  const projection = [user("read-next"), ...round("old-1"), ...round("unread")];
+  const previous = process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+  process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = "0";
+  try {
+    const result = handlers.turn_end(boundary({ toolResultEntryIds: ["unread"], context: { contextEntries: projection } }), ctx);
+    assert.deepEqual(result.entries.map((entry) => entry.targetId), ["old-1"]);
+  } finally {
+    if (previous === undefined) delete process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+    else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = previous;
+  }
+});
+
+test("yields to an earlier compaction draft and skips a previously edited target", () => {
+  const { handlers, ctx } = setup();
+  const compaction = { type: "compaction", summary: "earlier", firstKeptEntryId: "old-3", tokensBefore: 20000 };
+  assert.equal(handlers.turn_end(boundary({ entries: [compaction] }), ctx), undefined);
+  const earlier = { type: "context_edit", targetId: "old-1", replacement: { content: [{ type: "text", text: "earlier" }] } };
+  const result = handlers.turn_end(boundary({ entries: [earlier] }), ctx);
+  assert.equal(result.entries[0], earlier);
+  assert.deepEqual(result.entries.slice(1).map((entry) => entry.targetId), ["old-2"]);
+});
+
+test("successful compaction skips the first eligible turn after abort and length stops", () => {
+  const { handlers, ctx } = setup();
+  handlers.session_compact({ reason: "threshold" }, ctx);
+  assert.equal(handlers.turn_end(boundary({ outcome: "aborted" }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary({ message: { stopReason: "length" } }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
 });

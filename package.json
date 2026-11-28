@@ -1,6 +1,6 @@
 {
   "name": "pi-live-compact",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Cut finished Pi tool results in place. No model call. Leave the prefix before the cut unchanged.",
   "license": "MIT",
   "type": "module",
@@ -16,7 +16,8 @@
   "keywords": ["pi-package", "pi-extension", "compaction"],
   "files": ["src", "README.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:compat": "node test/compat.mjs"
   },
   "pi": {
     "extensions": ["./src/extension.js"]
