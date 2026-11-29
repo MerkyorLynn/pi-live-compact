@@ -31,26 +31,33 @@ function recordInfo(record) {
   };
 }
 
-function excerpt(record, offset, limit) {
+function excerpt(record, offset, limit, charOffset = 1) {
   const lines = record.text.split("\n");
   const start = positiveInteger(offset, 1) - 1;
   const end = Math.min(start + positiveInteger(limit, lines.length), lines.length);
   const selected = lines.slice(start, end).join("\n");
-  let text = selected.slice(0, MAX_TEXT);
-  if (selected.length > MAX_TEXT && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+  const from = charOffset - 1;
+  if (!Number.isSafeInteger(charOffset) || from < 0 || from > selected.length
+    || (from > 0 && /[\uDC00-\uDFFF]/.test(selected.charAt(from)) && /[\uD800-\uDBFF]/.test(selected.charAt(from - 1)))) {
+    return { error: "字符位置无效，请使用上次返回的 nextCharOffset。" };
+  }
+  let text = selected.slice(from, from + MAX_TEXT);
+  if (from + text.length < selected.length && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
   return {
     ...recordInfo(record), text, offset: start + 1, linesReturned: start < end ? text.split("\n").length : 0,
-    truncated: text.length < selected.length || start > 0 || end < lines.length,
+    truncated: from > 0 || from + text.length < selected.length || start > 0 || end < lines.length,
+    ...(from + text.length < selected.length ? { nextCharOffset: from + text.length + 1 } : {}),
   };
 }
 
 export function recallShadow(args, sessionId, root) {
   if (!sessionId) return { error: "无可召回的持久化会话。" };
-  const { toolCallId, pattern, offset, limit } = args ?? {};
+  const { toolCallId, pattern, offset, limit, charOffset } = args ?? {};
   if (toolCallId !== undefined && (typeof toolCallId !== "string" || !toolCallId || pattern !== undefined)) {
     return { error: "请只指定 toolCallId 或 pattern 中的一项。" };
   }
 
+  if (charOffset !== undefined && toolCallId === undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
   let matches;
   if (toolCallId === undefined) {
     if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
@@ -77,7 +84,7 @@ export function recallShadow(args, sessionId, root) {
       continue;
     }
     if (!record) continue;
-    if (toolCallId !== undefined) return excerpt(record, offset, limit);
+    if (toolCallId !== undefined) return excerpt(record, offset, limit, charOffset);
     seen.add(ref.key);
     try {
       if (!matches(record.text)) continue;
@@ -107,6 +114,7 @@ export function createRecallTool() {
       properties: {
         toolCallId: string("Exact tool call ID. Use instead of pattern."),
         pattern: string("Case-sensitive text or /regex/flags. Use instead of toolCallId.", 200),
+        charOffset: integer("Continuation position in the same line range. Pass nextCharOffset with the same offset and limit."),
         offset: integer("First line to retrieve, starting at 1."),
         limit: integer("Maximum lines for toolCallId, or maximum matches for pattern (default 20)."),
       },

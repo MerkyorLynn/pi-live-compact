@@ -42,17 +42,20 @@ def draw_chart(data, output, sans, mono):
         draw.text((x, y), value, font=font, fill=color, anchor=anchor)
 
     arms = data["arms"]
-    assert [arm["id"] for arm in arms] == ["stock", "0.1.4", "0.1.5"]
+    ids = [arm["id"] for arm in arms]
+    latest = ids == ["stock", "0.1.5", "0.1.6-default"]
+    assert latest or ids == ["stock", "0.1.4", "0.1.5"]
+    version = "0.1.6" if latest else "0.1.5"
     metrics = [arm["metrics"] for arm in arms]
     assert all(isinstance(values, dict) for values in metrics)
     setup = data["benchmark"]
     before, after = metrics[1:]
     count, checks = setup["taskCount"], setup["rubricChecks"]
 
-    word("Pi Live Compact 三组同题对照", 90, 107, title, GOLD)
+    word(f"Pi Live Compact {version} 三组同题对照" if latest else "Pi Live Compact 三组同题对照", 90, 107, title, GOLD)
     word(f"{setup['modelLabel']}  ·  Pi {setup['piVersion']}  ·  WebUniverse 固定 {count} 题 / {checks} 项评分",
          90, 174, subtitle, MUTED)
-    word("同一题序、夹具与评分器  ·  插件 20,000 token 起切  ·  最近 3 个工具轮保留",
+    word("同一题序、夹具与评分器  ·  0.1.5 显式 20k，0.1.6 默认 48k  ·  最近 3 个工具轮保留" if latest else "同一题序、夹具与评分器  ·  插件 20,000 token 起切  ·  最近 3 个工具轮保留",
          90, 224, note, GREEN)
     draw.rounded_rectangle((80, 264, 2320, 1200), radius=24, fill=PANEL, outline=RULE, width=2)
     draw.rounded_rectangle((1743, 281, 2296, 1183), radius=13, fill="#2a3548")
@@ -96,11 +99,11 @@ def draw_chart(data, output, sans, mono):
                       width=2 if index in groups else 1)
 
     draw.line((80, 1236, 2320, 1236), fill=RULE, width=2)
-    for i, (ref_label, reference) in enumerate((("0.1.4", before), ("原版 Pi", metrics[0]))):
+    for i, (ref_label, reference) in enumerate(((ids[1], before), ("原版 Pi", metrics[0]))):
         peak_delta = after["contextMax"] - reference["contextMax"]
         time_delta = (after["wallMs"] - reference["wallMs"]) / 1000
         cache_delta = (after["cacheHit"] - reference["cacheHit"]) * 100
-        highlights = (f"0.1.5 对 {ref_label}    "
+        highlights = (f"{version} 对 {ref_label}    "
                       f"整题 {after['pass'] - reference['pass']:+d}"
                       f"   ·   Rubric {after['rubricPassed'] - reference['rubricPassed']:+d} 项"
                       f"   ·   峰值 {peak_delta:+,} token"

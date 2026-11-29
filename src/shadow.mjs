@@ -105,6 +105,15 @@ function sessionDirectory(root, version, key) {
   if (directoryInfo(root) && directoryInfo(versionPath) && directoryInfo(path)) return path;
 }
 
+export function hasShadowSession(sessionId, root) {
+  if (!sessionId) return false;
+  try {
+    return VERSIONS.some((version) => sessionDirectory(root, version, sessionKey(sessionId)));
+  } catch {
+    return false;
+  }
+}
+
 function readRegularFile(path, limit) {
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info) return undefined;
@@ -203,7 +212,9 @@ function shadowMaxBytes(env = process.env) {
   return Number.isFinite(bytes) && bytes >= 1 ? Math.floor(bytes) : 512 * 1024 * 1024;
 }
 
-function pruneShadow(root, currentKey, maxBytes, turnIndex) {
+export function pruneShadow(root, sessionId, turnIndex) {
+  const currentKey = sessionKey(sessionId);
+  const maxBytes = shadowMaxBytes();
   const directories = [];
   let totalBytes = 0;
   try {
@@ -251,7 +262,7 @@ function pruneShadow(root, currentKey, maxBytes, turnIndex) {
   }
 }
 
-export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnIndex } = {}) {
+export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnIndex, deferPrune = false } = {}) {
   const targetId = String(cut.targetId || cut.toolCallId || "");
   function unavailable(status, reason) {
     logEvent({ event: "shadow", result: status, targetId, reason, turnIndex });
@@ -304,7 +315,7 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
     };
     const stored = writeNewFile(metaPath, JSON.stringify(meta));
     if (!stored && readShadowRecord(ref, sessionId, { maxBytes })?.sha256 !== checksum) throw new InvalidRecord("changed_body");
-    pruneShadow(base, session, shadowMaxBytes(), turnIndex);
+    if (!deferPrune) pruneShadow(base, sessionId, turnIndex);
     return { status: stored ? "stored" : "exists", path };
   } catch (error) {
     if (error instanceof InvalidRecord) return unavailable("mismatch", error.message);

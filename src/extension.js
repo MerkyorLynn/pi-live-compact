@@ -1,6 +1,7 @@
 import { applyShadowGate, estimateTokens, isCard, renderCut, resolveStartTokens, selectCuts, textOf } from "./plan.mjs";
+import { billionOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
-import { pinShadowSession, rememberOriginal, shadowRoot } from "./shadow.mjs";
+import { hasShadowSession, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
 function itemsFromProjection(entries) {
@@ -35,7 +36,7 @@ function sessionState(sessionId) {
   return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
 }
 
-function evaluate(event, ctx, items, state, log) {
+function evaluate(event, ctx, items, state, log, isTurn) {
   if (event.entries.some((entry) => entry.type === "compaction")) return { reason: "proposed_compaction" };
   const usage = ctx.getContextUsage?.();
   if (!items.length) return { reason: "empty_projection" };
@@ -45,6 +46,10 @@ function evaluate(event, ctx, items, state, log) {
   const compacted = projectionHasCompaction(event.context.contextEntries, items);
   if (compacted && !items.some(({ message }) => message.role === "user")) {
     return { reason: "compacted_no_user", usage, startTokens };
+  }
+  if (isTurn && state.skipAfterCompact) {
+    state.skipAfterCompact = false;
+    return { reason: "after_compact", usage, startTokens };
   }
   const excluded = new Set([...state.excluded, ...state.unread]);
   for (const entry of event.entries) {
@@ -57,16 +62,19 @@ function evaluate(event, ctx, items, state, log) {
   if (!state.releaseShadow && candidates.length) {
     log({ event: "shadow", result: "unavailable", reason: persisted ? "session_not_pinned" : "session_not_persisted" });
   }
+  let wroteBackup = false;
   const accepted = applyShadowGate(candidates, (cut) => {
     const backup = state.releaseShadow
-      ? rememberOriginal(cut, state.sessionId, state.shadowPath, { turnIndex: state.turnIndex })
+      ? rememberOriginal(cut, state.sessionId, state.shadowPath, { turnIndex: state.turnIndex, deferPrune: true })
       : { status: "unavailable" };
+    if (backup.status === "stored") wroteBackup = true;
     if (backup.status === "mismatch") state.excluded.add(cut.targetId);
     return backup;
   }).flatMap((cut) => {
     const finished = cut.backup.path ? renderCut(cut, cut.backup.path) : cut;
     return finished ? [finished] : [];
   });
+  if (wroteBackup) pruneShadow(state.shadowPath, state.sessionId, state.turnIndex);
   return { reason: "evaluated", usage, startTokens, candidates: candidates.length, accepted };
 }
 
@@ -91,9 +99,22 @@ export default function piLiveCompact(pi) {
     }
   }
 
+  function peerOwnsBoundary(ctx) {
+    const owner = billionOwner(pi, ctx?.model);
+    if (state.owner !== owner) {
+      log({ event: "ownership", owner: owner ? "billion" : "live_compact", reason: owner ?? "peer_absent" });
+      if (owner) {
+        state.pending = [];
+        state.awaitLocalTurn = true;
+      }
+      state.owner = owner;
+    }
+    return Boolean(owner);
+  }
+
   pi.on("session_start", (_event, ctx) => {
     switchSession(ctx?.sessionManager?.getSessionId?.());
-    pinCurrentSession(ctx);
+    if (!peerOwnsBoundary(ctx) || hasShadowSession(state.sessionId, shadowRoot())) pinCurrentSession(ctx);
   });
   pi.on("session_shutdown", () => switchSession());
   pi.on("session_compact", (event) => {
@@ -110,6 +131,8 @@ export default function piLiveCompact(pi) {
       const sessionId = ctx.sessionManager?.getSessionId?.();
       if (state.sessionId === undefined) state.sessionId = sessionId;
       else if (state.sessionId !== sessionId) switchSession(sessionId);
+      if (peerOwnsBoundary(ctx)) return;
+      if (state.awaitLocalTurn && kind !== "turn") return;
       if (state.unsupported) return;
       if (Number.isInteger(event?.turnIndex)) state.turnIndex = event.turnIndex;
       const isTurn = kind === "turn";
@@ -128,7 +151,10 @@ export default function piLiveCompact(pi) {
         log({ event: "shape_mismatch", reason: "tool_result_not_projected", boundary: kind });
         return;
       }
-      if (isTurn) state.unread = event.toolResultEntryIds;
+      if (isTurn) {
+        state.unread = event.toolResultEntryIds;
+        state.awaitLocalTurn = false;
+      }
       for (const targetId of state.pending) {
         const message = byId.get(targetId);
         if (message?.role === "toolResult" && isCard(message.content)) {
@@ -143,12 +169,8 @@ export default function piLiveCompact(pi) {
       state.pending = [];
 
       if (isTurn) {
-        let reason = event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
+        const reason = event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
           : event.message?.stopReason === "length" ? "stop_length" : undefined;
-        if (!reason && state.skipAfterCompact) {
-          state.skipAfterCompact = false;
-          reason = "after_compact";
-        }
         if (reason) {
           log({ event: "turn", result: "skip", reason });
           return;
@@ -158,7 +180,7 @@ export default function piLiveCompact(pi) {
       }
 
       const started = performance.now();
-      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log);
+      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn);
       const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,

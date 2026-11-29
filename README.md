@@ -1,10 +1,12 @@
 # Pi Live Compact
 
-![GLM-5.3 Flash 测评：原版 Pi、Live Compact 0.1.4 和 0.1.5](docs/benchmark-pi-glm53-three-way-0.1.5.png)
+![GLM‑5.3 Flash 固定 20 题：原版 Pi、Live Compact 0.1.5、0.1.6 默认 48k](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/v0.1.6/docs/benchmark-pi-glm53-0.1.6.png)
 
-GLM‑5.3 Flash 在 Pi 1.7.0 上使用相同的 20 道 WebUniverse 任务、题序和评分器，比较原版 Pi、Live Compact 0.1.4 和 0.1.5。插件两组取自 0.1.5 发布测评，原版 Pi 在同配置下补测。[逐题数据与原始计数](docs/benchmark-pi-glm53-three-way-0.1.5.json) · [绘图脚本](docs/render-benchmark-pi-glm53-three-way.py)
+Pi 1.7.0 上，GLM‑5.3 Flash 以相同题序、夹具和评分器完成 20 道 WebUniverse。原版 Pi、0.1.5（20k）和 0.1.6（默认 48k）分别通过 **8、7、10 道整题**，评分项为 **343、354、353 / 391**。0.1.6 默认组墙钟为 2,354.409 秒，峰值为 159,800 token。每组一次。[逐题计数与完整指标](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.6/docs/benchmark-pi-glm53-0.1.6.json) · [图表生成脚本](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.6/docs/render-benchmark-pi-glm53-three-way.py)
 
-0.1.5 的 GLM 与 StepC 发布测评详见 [PR #2](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
+0.1.6 同源码改用 20k 起切后为 6/20、356/391，耗时 2,708.267 秒，峰值 184,307。两档合计 72 次小切的备份都已逐字节验证。本版能力评价采用 GLM‑5.3 Flash。StepC 已更换模型，只保留运行观察。
+
+历史报告包括 [0.1.5 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.6/docs/benchmark-pi-glm53-three-way-0.1.5.json)和 [0.1.5 发布评测](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
 
 0.1.4 GLM-5.3 Flash 历史报告： [原对照图](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png) · [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
 
@@ -17,6 +19,10 @@ GLM‑5.3 Flash 在 Pi 1.7.0 上使用相同的 20 道 WebUniverse 任务、题�
 这个扩展和 DSH 使用相同的“本地小切、不调用模型”方向，但运行在 Pi 自己的 `turn_end` / `context_edit` 接口上，版本和数据都独立维护。
 
 Pi 自己的压缩要等到窗口快满，再调一次模型写摘要。这个扩展不替换那一次大压缩。它只在每轮结束时，把三轮以前的长工具结果收成卡片。
+
+## Billion Context 兼容
+
+0.1.6 支持把新压缩交给 Billion，继续读取已有 Live Compact 卡片。适用条件、Pi 1.7.0 实装结果和复现步骤见[兼容说明](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.6/docs/billion-compat-0.1.6.md)。
 
 ## 安装
 
@@ -70,7 +76,7 @@ POSIX 上备份目录使用 `0700`，文件使用 `0600`。Windows 无 ACL 保�
 
 中文、日文假名和韩文按每字约 1.5 token 估算。失败结果的错误行超过 40 行或卡片超过 6000 字符时保留原文。
 
-召回工具只查当前持久化会话，支持 `toolCallId` 加 1 起算的 `offset` / `limit`。每次至多返回 20,000 个原文字符。`pattern` 支持关键词或 `/regex/flags`，默认最多找 20 条，显式上限为 100 条。工具按 SHA256 校验、跳过超过 8 MiB 的备份，并可回显位于系统临时目录下的 bash 完整输出路径。
+召回工具只查当前持久化会话，支持 `toolCallId` 加 1 起算的 `offset` / `limit`。每次至多返回 20,000 个 UTF-16 单元。长行截断时，保持 offset 和 limit 不变，用返回的 nextCharOffset 作为下一次的 charOffset，可完整拼回原文。`pattern` 支持关键词或 `/regex/flags`，默认最多找 20 条，显式上限为 100 条。工具按 SHA256 校验、跳过超过 8 MiB 的备份，并可回显位于系统临时目录下的 bash 完整输出路径。
 
 `npm test` 运行离线单测。`npm run test:compat` 在 `.compat/` 缓存已发布的 Pi 1.5.2 和 1.7.0，验证真实宿主投影。无法获取或安装宿主包时会打印对应版本的跳过原因。
 
