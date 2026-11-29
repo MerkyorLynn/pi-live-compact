@@ -1,6 +1,6 @@
 # Pi 与 Billion Context 的兼容性
 
-本候选在 Pi 1.7.0 与正式 npm 包 Billion Context 0.1.217 上验证。Billion 接管期间负责新的上下文压缩。Live Compact 暂停 turn 与 settle 小切，并停止写入新的原文备份。已有的 Live Compact 卡片仍可用内置 read 取回；显式开启的 live_compact_recall 可以按当前会话检索留存备份。Billion 自己产生的块使用其 compress 回执里的块编号调用 decompress。
+0.1.6在 Pi 1.7.0 与正式 npm 包 Billion Context 0.1.217 上验证。Billion 接管期间负责新的上下文压缩。Live Compact 暂停 turn 与 settle 小切，并停止写入新的原文备份。已有的 Live Compact 卡片仍可用内置 read 取回；显式开启的 live_compact_recall 可以按当前会话检索留存备份。Billion 自己产生的块使用其 compress 回执里的块编号调用 decompress。
 
 ## 使用
 
@@ -21,7 +21,7 @@
 
 ## 本机复现
 
-安装固定版本的 Pi 和 Billion 到隔离目录，从候选仓库根目录运行。测试使用 Node 24、本机回环地址与临时会话。前三个参数分别为模式、Pi 包目录、Billion 包目录。第四个参数支持 live-first 或 billion-first。
+安装固定版本的 Pi 和 Billion 到隔离目录，从本仓库根目录运行。测试使用 Node 24、本机回环地址与临时会话。前三个参数分别为模式、Pi 包目录、Billion 包目录。第四个参数支持 live-first 或 billion-first。
 
 ```sh
 npm install --prefix .compat/billion --no-audit --no-fund @earendil-works/pi-coding-agent@1.7.0 billion-context@0.1.217
