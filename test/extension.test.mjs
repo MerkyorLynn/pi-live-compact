@@ -311,3 +311,32 @@ test("an external owner suppresses both boundaries, resumes only on a local turn
   assert.equal(handlers.agent_before_settle(first, ctx), undefined);
   assert.ok(handlers.turn_end(first, ctx)?.entries.length);
 });
+
+test("Billion keeps existing cards readable and pins their session without creating new backups", async (t) => {
+  const { rememberOriginal } = await import("../src/shadow.mjs");
+  const folder = mkdtempSync(join(tmpdir(), "pi-existing-cards-"));
+  const previous = { ...process.env };
+  t.after(() => {
+    for (const name of ["PI_LIVE_COMPACT_OWNER", "PI_LIVE_COMPACT_RECALL", "PI_LIVE_COMPACT_SHADOW", "PI_LIVE_COMPACT_SHADOW_MAX_MB"]) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  });
+  Object.assign(process.env, { PI_LIVE_COMPACT_OWNER: "billion", PI_LIVE_COMPACT_RECALL: "1",
+    PI_LIVE_COMPACT_SHADOW: folder, PI_LIVE_COMPACT_SHADOW_MAX_MB: "0.001" });
+  const text = "a historical tool result\n".repeat(100);
+  const first = rememberOriginal({ targetId: "original", toolCallId: "old-call", text }, "returning", folder);
+  assert.equal(first.status, "stored");
+  const hooks = {};
+  let tool;
+  piLiveCompact({ on: (name, handler) => { hooks[name] = handler; }, registerTool: (value) => { tool = value; } });
+  const ctx = { getContextUsage: () => ({ tokens: 50000, contextWindow: 200000 }), sessionManager: { getSessionId: () => "returning", isPersisted: () => true } };
+  hooks.session_start({}, ctx);
+  try {
+    rememberOriginal({ targetId: "other", text }, "different", folder);
+    assert.equal(hooks.turn_end(boundary(), ctx), undefined);
+    const result = await tool.execute("read-back", { toolCallId: "old-call" }, undefined, undefined, ctx);
+    assert.ok(result.content[0].text.endsWith(text));
+    assert.ok(existsSync(first.path));
+  } finally { hooks.session_shutdown({}, ctx); }
+});

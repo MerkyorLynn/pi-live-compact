@@ -1,0 +1,252 @@
+{
+  "pi": "1.7.0",
+  "billion": "0.1.217",
+  "candidateSourceTree": "f927a18c67142c305003fc593f27982fe5a7dfea",
+  "fixtureTransport": "loopback OpenAI-compatible deterministic stream",
+  "cases": [
+    {
+      "mode": "inline",
+      "order": "billion-first",
+      "requests": 13,
+      "reads": 6,
+      "edits": 0,
+      "captured": false,
+      "sawFolded": true,
+      "sawRestored": true,
+      "blockId": "b1",
+      "peers": [
+        "compress",
+        "decompress",
+        "search_context"
+      ]
+    },
+    {
+      "mode": "inline",
+      "order": "live-first",
+      "requests": 13,
+      "reads": 6,
+      "edits": 0,
+      "captured": false,
+      "sawFolded": true,
+      "sawRestored": true,
+      "blockId": "b1",
+      "peers": [
+        "compress",
+        "decompress",
+        "search_context"
+      ]
+    },
+    {
+      "mode": "local",
+      "order": "live-first",
+      "requests": 7,
+      "reads": 6,
+      "edits": 3,
+      "captured": true,
+      "sawFolded": false,
+      "sawRestored": false,
+      "blockId": null,
+      "peers": []
+    },
+    {
+      "mode": "proxy",
+      "order": "billion-first",
+      "requests": 13,
+      "reads": 6,
+      "edits": 0,
+      "captured": false,
+      "sawFolded": true,
+      "sawRestored": true,
+      "blockId": "b1",
+      "peers": [
+        "compress",
+        "decompress",
+        "search_context"
+      ]
+    },
+    {
+      "mode": "proxy",
+      "order": "live-first",
+      "requests": 13,
+      "reads": 6,
+      "edits": 0,
+      "captured": false,
+      "sawFolded": true,
+      "sawRestored": true,
+      "blockId": "b1",
+      "peers": [
+        "compress",
+        "decompress",
+        "search_context"
+      ]
+    },
+    {
+      "mode": "routed",
+      "order": "live-first",
+      "requests": 13,
+      "reads": 6,
+      "edits": 0,
+      "captured": false,
+      "sawFolded": true,
+      "sawRestored": true,
+      "blockId": "b1",
+      "peers": [
+        "compress",
+        "decompress",
+        "search_context"
+      ]
+    }
+  ],
+  "liveGLM": {
+    "model": "glm-5.3-flash",
+    "requests": 6,
+    "tools": [
+      {
+        "name": "read",
+        "error": false
+      },
+      {
+        "name": "acp_status",
+        "error": false
+      },
+      {
+        "name": "compress",
+        "error": false
+      }
+    ],
+    "statusOK": true,
+    "folded": true,
+    "edits": 0,
+    "shadow": false,
+    "owner": true
+  },
+  "quotaBenchmark": {
+    "host": "macOS local filesystem",
+    "order": [
+      "0.1.5",
+      "0.1.6-rc.1"
+    ],
+    "cells": [
+      {
+        "pairs": 0,
+        "proposalsPerBoundary": 8,
+        "warmup": 4,
+        "measured": 20,
+        "versions": [
+          {
+            "p50Ms": 101.90566700000011,
+            "p95Ms": 112.80062499999985,
+            "samplesMs": [
+              84.12154199999998,
+              96.57220799999993,
+              103.81574999999998,
+              93.63579200000004,
+              96.49099999999999,
+              119.48079199999984,
+              110.32508400000006,
+              110.19129199999998,
+              105.21295799999962,
+              96.93287499999997,
+              99.82945800000016,
+              111.8337919999999,
+              96.87229200000002,
+              106.3267079999996,
+              112.80062499999985,
+              104.51791700000012,
+              107.60791599999993,
+              97.38012499999968,
+              98.40458300000046,
+              99.99558400000024
+            ]
+          },
+          {
+            "p50Ms": 100.34208349999994,
+            "p95Ms": 121.358833,
+            "samplesMs": [
+              85.04679199999998,
+              85.43166699999995,
+              106.17629099999999,
+              121.358833,
+              118.32004199999983,
+              99.42704200000003,
+              99.99008400000002,
+              114.24099999999999,
+              98.08216700000003,
+              101.89320799999996,
+              99.82516699999996,
+              94.1255000000001,
+              119.25250000000005,
+              123.06108300000005,
+              100.69408299999986,
+              99.82191700000021,
+              102.19754199999988,
+              99.83458299999984,
+              95.31137500000023,
+              114.81112500000017
+            ]
+          }
+        ]
+      },
+      {
+        "pairs": 1000,
+        "proposalsPerBoundary": 8,
+        "warmup": 4,
+        "measured": 20,
+        "versions": [
+          {
+            "p50Ms": 134.56079149999914,
+            "p95Ms": 145.4937080000018,
+            "samplesMs": [
+              141.91266600000017,
+              134.66845799999828,
+              127.28712500000074,
+              134.453125,
+              129.6001669999987,
+              135.8189170000005,
+              134.22908300000017,
+              140.85475000000042,
+              127.18254200000047,
+              134.75541599999997,
+              127.51383300000089,
+              142.16649999999936,
+              145.4937080000018,
+              128.07487500000207,
+              126.40500000000247,
+              133.84108299999934,
+              137.9734589999971,
+              133.73004199999923,
+              139.11008299999958,
+              295.1000000000022
+            ]
+          },
+          {
+            "p50Ms": 96.4490835000015,
+            "p95Ms": 106.24733299999934,
+            "samplesMs": [
+              99.71916600000077,
+              95.1166659999999,
+              106.24733299999934,
+              105.75641700000051,
+              90.24012500000026,
+              101.75804199999948,
+              110.18783299999996,
+              104.20766699999876,
+              90.46087499999885,
+              91.88387500000135,
+              92.14949999999953,
+              94.5322500000002,
+              97.66816699999981,
+              94.66095800000039,
+              97.56341700000121,
+              98.63916700000118,
+              88.07908300000054,
+              102.65179100000023,
+              88.7955409999995,
+              95.3347500000018
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
