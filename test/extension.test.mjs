@@ -97,7 +97,8 @@ test("keeps skipping a split-turn projection until a new user message", async ()
   assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
   assert.equal(await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: noUser } }, ctx), undefined);
   const resumed = await handlers.turn_end({ outcome: "completed", message: { stopReason: "toolUse" }, entries: [], toolResultEntryIds: ["current-1"], context: { contextEntries: contextEntries() } }, ctx);
-  assert.ok(resumed?.entries?.length);
+  assert.equal(resumed, undefined);
+  assert.ok((await handlers.turn_end(boundary(), ctx))?.entries?.length);
 });
 
 test("does not leave compaction state stuck after an error turn", async () => {
@@ -282,4 +283,31 @@ test("successful compaction skips the first eligible turn after abort and length
   assert.equal(handlers.turn_end(boundary({ message: { stopReason: "length" } }), ctx), undefined);
   assert.equal(handlers.turn_end(boundary(), ctx), undefined);
   assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
+});
+
+test("preserves post-compaction skip until a completed eligible projection", () => {
+  const { handlers, ctx } = setup();
+  handlers.session_compact({ reason: "threshold" }, ctx);
+  for (const usage of [null, { tokens: 10000, contextWindow: 200000 }]) {
+    assert.equal(handlers.turn_end(boundary(), { ...ctx, getContextUsage: () => usage }), undefined);
+  }
+  assert.equal(handlers.turn_end(boundary({ entries: [{ type: "compaction" }] }), ctx), undefined);
+  assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+  assert.ok(handlers.turn_end(boundary(), ctx)?.entries.length);
+});
+
+test("an external owner suppresses both boundaries, resumes only on a local turn", (t) => {
+  const previous = process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
+  process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
+    else process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = previous;
+  });
+  const { handlers, ctx } = setup();
+  const routed = { ...ctx, model: { baseUrl: "http://localhost:8787/bili/https://example.org/v1" } };
+  const first = boundary();
+  assert.equal(handlers.turn_end(first, routed), undefined);
+  assert.equal(handlers.agent_before_settle(first, routed), undefined);
+  assert.equal(handlers.agent_before_settle(first, ctx), undefined);
+  assert.ok(handlers.turn_end(first, ctx)?.entries.length);
 });

@@ -79,3 +79,20 @@ test("the active and rotated logs remain bounded and private", () => {
     if (process.platform !== "win32") assert.equal(info.mode & 0o777, 0o600);
   }
 });
+
+test("a long JSON line pages losslessly, including a split surrogate pair", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-recall-cursor-"));
+  const line = "a".repeat(19999) + "😀" + "b".repeat(23201);
+  const text = "head\n" + line + "\ntail";
+  rememberOriginal({ targetId: "id", toolCallId: "call", text }, "s", root);
+  const args = { toolCallId: "call", offset: 2, limit: 1 };
+  let page = recallShadow(args, "s", root);
+  let output = page.text;
+  assert.equal(page.nextCharOffset, 20000);
+  assert.ok(recallShadow({ ...args, charOffset: 20001 }, "s", root).error);
+  while (page.nextCharOffset) {
+    page = recallShadow({ ...args, charOffset: page.nextCharOffset }, "s", root);
+    output += page.text;
+  }
+  assert.equal(output, line);
+});
