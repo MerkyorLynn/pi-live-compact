@@ -58,7 +58,10 @@ async function checkHost({ buildSessionProjection, projectContextEntry }) {
     getContextUsage: () => ({ tokens: 48000, contextWindow: 200000 }),
     sessionManager: { getSessionId: () => "compat", isPersisted: () => false },
   };
-  const first = boundary(1);
+  // Active single-user task below pressure (70% = 140k) stays protected.
+  assert.equal(await handlers.turn_end(boundary(1), ctx), undefined);
+  append({ type: "message", message: { role: "user", content: "Start a follow-up task." } }, "user-2");
+  const first = boundary(2);
   const { entries: edits } = await handlers.turn_end(first, ctx);
   assert.deepEqual(edits.map((edit) => edit.targetId), ["result-1", "result-2", "result-3"]);
   for (const edit of edits) {
@@ -66,7 +69,7 @@ async function checkHost({ buildSessionProjection, projectContextEntry }) {
     assert.ok(isCard(projectContextEntry(source, edit)[0].content));
     append(edit, `edit-${edit.targetId}`);
   }
-  const second = boundary(2);
+  const second = boundary(3);
   const projected = new Map(second.context.contextEntries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
   for (let round = 1; round <= 3; round++) assert.ok(isCard(projected.get(`result-${round}`).content));
   for (let round = 4; round <= 6; round++) assert.deepEqual(projected.get(`result-${round}`).content, [{ type: "text", text: raw }]);

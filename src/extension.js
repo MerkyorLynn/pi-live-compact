@@ -1,4 +1,4 @@
-import { applyShadowGate, estimateTokens, isCard, renderCut, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { billionOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
 import { hasShadowSession, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
@@ -55,8 +55,13 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   for (const entry of event.entries) {
     if (entry.type === "context_edit") excluded.add(entry.targetId);
   }
+  const pressureTokens = resolvePressureTokens(usage.contextWindow, startTokens);
+  const guardUserSpans = resolveGuardUserSpans(process.env, {
+    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens,
+  });
   const candidates = selectCuts(items, {
-    totalTokens: usage.tokens, startTokens, bigGate: Infinity, compacted, excluded,
+    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens, guardUserSpans,
+    bigGate: Infinity, compacted, excluded,
   });
   const persisted = ctx.sessionManager?.isPersisted?.() !== false;
   if (!state.releaseShadow && candidates.length) {
@@ -76,7 +81,7 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
     return finished ? [finished] : [];
   });
   if (wroteBackup) pruneShadow(state.shadowPath, state.sessionId, state.turnIndex);
-  return { reason: "evaluated", usage, startTokens, candidates: candidates.length, accepted };
+  return { reason: "evaluated", usage, startTokens, pressureTokens, guardUserSpans, candidates: candidates.length, accepted };
 }
 
 export default function piLiveCompact(pi) {
@@ -194,11 +199,12 @@ export default function piLiveCompact(pi) {
       }
 
       const started = performance.now();
-      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
+      const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
       const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
-        startTokens: startTokens ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
+        startTokens: startTokens ?? null, pressureTokens: Number.isFinite(pressureTokens) ? pressureTokens : null,
+        guardUserSpans: guardUserSpans ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
         elapsedMs: performance.now() - started,
       });
       if (!accepted.length) return;

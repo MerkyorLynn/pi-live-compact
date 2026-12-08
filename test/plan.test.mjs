@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, renderCut, resolveRequireBackup, resolveStartTokens, resolveGuardUserSpans, safeSliceStart, safeSliceEnd } from "../src/plan.mjs";
+import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, renderCut, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, resolveGuardUserSpans, safeSliceStart, safeSliceEnd } from "../src/plan.mjs";
 import { rememberOriginal } from "../src/shadow.mjs";
 
 function result(id, name, text, extra = {}) {
@@ -353,4 +353,39 @@ test("estimateTokens matches Unicode CJK regex across BMP and astral edge cases"
     "𠀀𪛖𫝀😀🚀", "混合 text 123 テスト 한글 漢字 \ud800 lone",
   ];
   for (const sample of samples) assert.equal(estimateTokens(sample), legacy(sample));
+});
+
+test("adaptive guard protects the active user span below window pressure and relaxes under pressure", () => {
+  assert.equal(resolvePressureTokens(32_000, 8_000, {}), 8_000);
+  assert.equal(resolvePressureTokens(64_000, 16_000, {}), 39_424);
+  assert.equal(resolvePressureTokens(128_000, 32_000, {}), 89_600);
+  assert.equal(resolvePressureTokens(200_000, 48_000, {}), 140_000);
+  assert.equal(resolvePressureTokens(1_000_000, 48_000, {}), 700_000);
+  assert.equal(resolvePressureTokens(1_000_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "50%" }), 500_000);
+  assert.equal(resolvePressureTokens(200_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "120000" }), 120_000);
+
+  // Below pressure: guards active user span (1); at/above pressure: relaxes (0).
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 60_000, contextWindow: 200_000, startTokens: 48_000 }), 1);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 139_999, contextWindow: 200_000, startTokens: 48_000 }), 1);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 140_000, contextWindow: 200_000, startTokens: 48_000 }), 0);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 500_000, contextWindow: 1_000_000, startTokens: 48_000 }), 1);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 700_000, contextWindow: 1_000_000, startTokens: 48_000 }), 0);
+  // Small 32k window relaxes immediately at start line (8k).
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 8_000, contextWindow: 32_000, startTokens: 8_000 }), 0);
+  // Explicit env setting always wins; blank string keeps adaptive default.
+  assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "0" }, { totalTokens: 60_000, contextWindow: 1_000_000 }), 0);
+  assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "2" }, { totalTokens: 900_000, contextWindow: 1_000_000 }), 2);
+  assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "" }, { totalTokens: 60_000, contextWindow: 1_000_000 }), 1);
+
+  const text = "x".repeat(8000);
+  const singleTask = indexed([user("active"), ...[1, 2, 3, 4].map((n) => round(`s${n}`, "read", text))]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 100_000, contextWindow: 1_000_000, bigGate: Infinity }), []);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 700_000, contextWindow: 1_000_000, bigGate: Infinity }).map((c) => c.targetId), ["s1"]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 140_000, contextWindow: 200_000 }).map((c) => c.targetId), ["s1"]);
+
+  const twoTasks = indexed([
+    user("done"), ...[1, 2, 3, 4].map((n) => round(`d${n}`, "read", text)),
+    user("now"), ...[1, 2, 3, 4].map((n) => round(`n${n}`, "read", text)),
+  ]);
+  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1"]);
 });
