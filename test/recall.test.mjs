@@ -96,3 +96,30 @@ test("a long JSON line pages losslessly, including a split surrogate pair", () =
   }
   assert.equal(output, line);
 });
+
+test("pattern search returns bounded 1-based matchLines, surrogate-safe previews, multiline regex hits, and enforces scan budget", () => {
+  const dir = root();
+  const many = Array.from({ length: 8 }, (_, i) => `row ${i + 1}: needle ${i === 0 ? "x".repeat(144) + "😀tail" : ""}`).join("\n");
+  save(dir, "one", "many", many);
+  const plain = recallShadow({ pattern: "needle" }, "one", dir);
+  assert.equal(plain.hits.length, 1);
+  assert.equal(plain.hits[0].matchLines.length, 5);
+  assert.equal(plain.hits[0].moreMatches, true);
+  assert.deepEqual(plain.hits[0].matchLines.map((m) => m.line), [1, 2, 3, 4, 5]);
+  assert.equal(plain.hits[0].matchLines[0].preview.isWellFormed(), true);
+  assert.ok(plain.hits[0].matchLines[0].preview.length <= 160);
+
+  const rx = recallShadow({ pattern: "/needle/" }, "one", dir);
+  assert.equal(rx.hits[0].matchLines.length, 5);
+  assert.equal(rx.hits[0].moreMatches, true);
+
+  save(dir, "two", "multi", "alpha\nbeta");
+  const multi = recallShadow({ pattern: "/alpha\\nbeta/s" }, "two", dir);
+  assert.deepEqual(multi.hits.map((h) => h.toolCallId), ["multi"]);
+  assert.deepEqual(multi.hits[0].matchLines, []);
+
+  for (let i = 0; i < 4; i++) save(dir, "budget", `b${i}`, `item-${i}-` + "y".repeat(2048));
+  const truncated = recallShadow({ pattern: "absent" }, "budget", dir, { maxScanBytes: 3000 });
+  assert.equal(truncated.scanTruncated, true);
+  assert.ok(truncated.scannedBytes >= 3000 && truncated.scannedBytes < 8192);
+});
