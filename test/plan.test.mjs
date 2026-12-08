@@ -158,7 +158,9 @@ test("can protect the current user span when explicitly requested", () => {
     ...[1, 2, 3, 4].map((n) => round(`now${n}`, "bash", text)),
   ]);
   const cuts = selectCuts(entries, { totalTokens: 48000, guardUserSpans: 1 });
-  assert.deepEqual(cuts.map((cut) => cut.targetId), ["old1"]);
+  assert.deepEqual(cuts.map((cut) => cut.targetId), ["old1", "old2", "old3", "old4"]);
+  const retained = selectCuts(entries, { totalTokens: 48000, guardUserSpans: 1, settings: cutSettings({}) });
+  assert.deepEqual(retained.map((cut) => cut.targetId), ["old1"]);
 });
 
 test("cuts old rounds inside a single long user task while keeping the latest three", () => {
@@ -358,18 +360,18 @@ test("estimateTokens matches Unicode CJK regex across BMP and astral edge cases"
 test("adaptive guard protects the active user span below window pressure and relaxes under pressure", () => {
   assert.equal(resolvePressureTokens(32_000, 8_000, {}), 8_000);
   assert.equal(resolvePressureTokens(64_000, 16_000, {}), 39_424);
-  assert.equal(resolvePressureTokens(128_000, 32_000, {}), 89_600);
-  assert.equal(resolvePressureTokens(200_000, 48_000, {}), 140_000);
-  assert.equal(resolvePressureTokens(1_000_000, 48_000, {}), 700_000);
+  assert.equal(resolvePressureTokens(128_000, 32_000, {}), 103_424);
+  assert.equal(resolvePressureTokens(200_000, 48_000, {}), 170_000);
+  assert.equal(resolvePressureTokens(1_000_000, 48_000, {}), 850_000);
   assert.equal(resolvePressureTokens(1_000_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "50%" }), 500_000);
   assert.equal(resolvePressureTokens(200_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "120000" }), 120_000);
 
   // Below pressure: guards active user span (1); at/above pressure: relaxes (0).
   assert.equal(resolveGuardUserSpans({}, { totalTokens: 60_000, contextWindow: 200_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 139_999, contextWindow: 200_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 140_000, contextWindow: 200_000, startTokens: 48_000 }), 0);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 169_999, contextWindow: 200_000, startTokens: 48_000 }), 1);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 170_000, contextWindow: 200_000, startTokens: 48_000 }), 0);
   assert.equal(resolveGuardUserSpans({}, { totalTokens: 500_000, contextWindow: 1_000_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 700_000, contextWindow: 1_000_000, startTokens: 48_000 }), 0);
+  assert.equal(resolveGuardUserSpans({}, { totalTokens: 850_000, contextWindow: 1_000_000, startTokens: 48_000 }), 0);
   // Small 32k window relaxes immediately at start line (8k).
   assert.equal(resolveGuardUserSpans({}, { totalTokens: 8_000, contextWindow: 32_000, startTokens: 8_000 }), 0);
   // Explicit env setting always wins; blank string keeps adaptive default.
@@ -380,12 +382,23 @@ test("adaptive guard protects the active user span below window pressure and rel
   const text = "x".repeat(8000);
   const singleTask = indexed([user("active"), ...[1, 2, 3, 4].map((n) => round(`s${n}`, "read", text))]);
   assert.deepEqual(selectCuts(singleTask, { totalTokens: 100_000, contextWindow: 1_000_000, bigGate: Infinity }), []);
-  assert.deepEqual(selectCuts(singleTask, { totalTokens: 700_000, contextWindow: 1_000_000, bigGate: Infinity }).map((c) => c.targetId), ["s1"]);
-  assert.deepEqual(selectCuts(singleTask, { totalTokens: 140_000, contextWindow: 200_000 }).map((c) => c.targetId), ["s1"]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 850_000, contextWindow: 1_000_000, bigGate: Infinity }).map((c) => c.targetId), ["s1"]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 169_999, contextWindow: 200_000 }), []);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 170_000, contextWindow: 200_000 }).map((c) => c.targetId), ["s1"]);
 
   const twoTasks = indexed([
     user("done"), ...[1, 2, 3, 4].map((n) => round(`d${n}`, "read", text)),
     user("now"), ...[1, 2, 3, 4].map((n) => round(`n${n}`, "read", text)),
   ]);
-  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1"]);
+  // Guarded mode flushes the entire completed prior user span in one batch (no lag-2 leftovers).
+  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2", "d3", "d4"]);
+  // Explicit PI_LIVE_COMPACT_KEEP_ROUNDS still applies inside closed spans.
+  const prevKeep = process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+  process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = "2";
+  try {
+    assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2"]);
+  } finally {
+    if (prevKeep === undefined) delete process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+    else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = prevKeep;
+  }
 });

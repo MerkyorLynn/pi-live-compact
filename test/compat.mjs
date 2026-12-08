@@ -58,21 +58,27 @@ async function checkHost({ buildSessionProjection, projectContextEntry }) {
     getContextUsage: () => ({ tokens: 48000, contextWindow: 200000 }),
     sessionManager: { getSessionId: () => "compat", isPersisted: () => false },
   };
-  // Active single-user task below pressure (70% = 140k) stays protected.
+  // Active single-user task below pressure (85% = 170k) stays protected.
   assert.equal(await handlers.turn_end(boundary(1), ctx), undefined);
   append({ type: "message", message: { role: "user", content: "Start a follow-up task." } }, "user-2");
-  const first = boundary(2);
+  append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call-7", name: "bash", arguments: {} }] } }, "call-7");
+  append({ type: "message", message: { role: "toolResult", toolCallId: "call-7", toolName: "bash", content: [{ type: "text", text: raw }] } }, "result-7");
+  const boundary2 = (turnIndex) => ({
+    outcome: "completed", turnIndex, toolResultEntryIds: ["result-7"], entries: [],
+    context: { contextEntries: buildSessionProjection(entries, entries.at(-1).id, new Map(entries.map((entry) => [entry.id, entry]))).entries },
+  });
+  const first = boundary2(2);
   const { entries: edits } = await handlers.turn_end(first, ctx);
-  assert.deepEqual(edits.map((edit) => edit.targetId), ["result-1", "result-2", "result-3"]);
+  assert.deepEqual(edits.map((edit) => edit.targetId), ["result-1", "result-2", "result-3", "result-4", "result-5", "result-6"]);
   for (const edit of edits) {
     const source = entries.find((entry) => entry.id === edit.targetId);
     assert.ok(isCard(projectContextEntry(source, edit)[0].content));
     append(edit, `edit-${edit.targetId}`);
   }
-  const second = boundary(3);
+  const second = boundary2(3);
   const projected = new Map(second.context.contextEntries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
-  for (let round = 1; round <= 3; round++) assert.ok(isCard(projected.get(`result-${round}`).content));
-  for (let round = 4; round <= 6; round++) assert.deepEqual(projected.get(`result-${round}`).content, [{ type: "text", text: raw }]);
+  for (let round = 1; round <= 6; round++) assert.ok(isCard(projected.get(`result-${round}`).content));
+  assert.deepEqual(projected.get("result-7").content, [{ type: "text", text: raw }]);
   assert.equal(await handlers.turn_end(second, ctx), undefined);
 }
 

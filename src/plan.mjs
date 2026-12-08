@@ -5,7 +5,7 @@ export const CHUNK_MIN = 1000;
 export const POINTER_TOKENS = 32000;
 export const URGENT_TOKENS = 48000;
 export const KEEP_ROUNDS = 3;
-export const PRESSURE_RATIO = 0.7;
+export const PRESSURE_RATIO = 0.85;
 export const PRESSURE_HEADROOM = 24576;
 export const BIG_GATE = 650000;
 export const CARD_MARK = "spine-checkpoint";
@@ -325,7 +325,9 @@ export function selectCuts(entries, options = {}) {
     ? userIndices[userIndices.length - guardUserSpans]
     : -1;
   const closed = guardAt < 0 ? finished : finished.filter((round) => round.end < guardAt);
-  const candidates = closed.slice(0, closed.length - retainedRounds(closed, settings.keepRounds, settings.keepTokens));
+  const explicitKeep = Boolean(options.settings || String(process.env.PI_LIVE_COMPACT_KEEP_ROUNDS ?? "").trim() || settings.keepTokens > 0);
+  const retain = guardAt >= 0 && !explicitKeep ? 0 : retainedRounds(closed, settings.keepRounds, settings.keepTokens);
+  const candidates = closed.slice(0, closed.length - retain);
   const cuts = [];
   for (const round of candidates) {
     if (round.end <= floor) continue;

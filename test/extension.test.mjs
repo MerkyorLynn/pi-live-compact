@@ -435,17 +435,17 @@ test("default adaptive guard skips active single-user task below pressure, batch
   const { handlers, ctx } = setup();
   const oneTask = [user("t1"), ...round("a1"), ...round("a2"), ...round("a3"), ...round("a4"), ...round("a5")];
   const lowCtx = { ...ctx, getContextUsage: () => ({ tokens: 100_000, contextWindow: 1_000_000 }) };
-  // Below 70% (700k): active single-user task stays verbatim (zero mid-task rereads).
+  // Below 85% (850k): active single-user task stays verbatim (zero mid-task rereads).
   assert.equal(handlers.turn_end(boundary({ turnIndex: 1, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), lowCtx), undefined);
-  // Once user sends t2, completed t1 is compacted in one batch while t2 stays raw.
+  // Once user sends t2, entire completed t1 is flushed in one batch while t2 stays raw.
   const twoTasks = [...oneTask, user("t2"), ...round("b1"), ...round("b2"), ...round("b3"), ...round("b4")];
   const r2 = handlers.turn_end(boundary({ turnIndex: 2, toolResultEntryIds: ["b4"], context: { contextEntries: twoTasks } }), lowCtx);
-  assert.deepEqual(r2.entries.map((e) => e.targetId), ["a1", "a2"]);
-  // At >= 70% pressure (700k): relaxes guard and compacts old rounds inside active task.
-  const highCtx = { ...ctx, getContextUsage: () => ({ tokens: 700_000, contextWindow: 1_000_000 }) };
+  assert.deepEqual(r2.entries.map((e) => e.targetId), ["a1", "a2", "a3", "a4", "a5"]);
+  // At >= 85% pressure (850k): relaxes guard and compacts old rounds inside active task (keeping latest 3).
+  const highCtx = { ...ctx, getContextUsage: () => ({ tokens: 850_000, contextWindow: 1_000_000 }) };
   const r3 = handlers.turn_end(boundary({ turnIndex: 3, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), highCtx);
   assert.deepEqual(r3.entries.map((e) => e.targetId), ["a1", "a2"]);
   const lastTurn = loggedEvents().filter((e) => e.event === "turn").at(-1);
   assert.equal(lastTurn.guardUserSpans, 0);
-  assert.equal(lastTurn.pressureTokens, 700_000);
+  assert.equal(lastTurn.pressureTokens, 850_000);
 });

@@ -21,13 +21,36 @@ function projectionHasCompaction(entries, items) {
     || items.some(({ message }) => message.role === "compactionSummary" || message.role === "branchSummary");
 }
 
+function messageTokens(message) {
+  const content = message?.content;
+  if (typeof content === "string") return estimateTokens(content);
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const block of content) {
+    if (!block) continue;
+    if (block.type === "text" && typeof block.text === "string") total += estimateTokens(block.text);
+    else if (block.type === "thinking" && typeof block.thinking === "string") total += estimateTokens(block.thinking);
+    else if (block.type === "toolCall") {
+      total += estimateTokens(block.name);
+      if (block.arguments !== undefined) {
+        try {
+          total += estimateTokens(JSON.stringify(block.arguments));
+        } catch {
+          // Non-serializable arguments stay excluded from telemetry estimates.
+        }
+      }
+    }
+  }
+  return total;
+}
+
 function tailEstimates(items, accepted) {
   const cards = new Map(accepted.map((cut) => [cut.index, cut.cardText]));
   const tails = new Map();
   let tokens = 0;
   for (let index = items.length - 1; index >= accepted[0].index; index--) {
     if (cards.has(index)) tails.set(index, tokens);
-    tokens += estimateTokens(cards.get(index) ?? textOf(items[index].message.content));
+    tokens += cards.has(index) ? estimateTokens(cards.get(index)) : messageTokens(items[index].message);
   }
   return tails;
 }
