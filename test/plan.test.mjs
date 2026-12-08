@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, renderCut, resolveStartTokens, resolveGuardUserSpans } from "../src/plan.mjs";
+import { selectCuts, applyShadowGate, estimateTokens, POINTER_TOKENS, BIG_GATE, CARD_MARK, CARD_HEADER, cardText, cutSettings, isCard, isToolFailure, renderCut, resolveRequireBackup, resolveStartTokens, resolveGuardUserSpans, safeSliceStart, safeSliceEnd } from "../src/plan.mjs";
 import { rememberOriginal } from "../src/shadow.mjs";
 
 function result(id, name, text, extra = {}) {
@@ -304,4 +304,53 @@ test("a normal read card does not extract source code as error messages", () => 
   const [cut] = selectCuts(indexed([round("read", "read", source), ...kept]), { totalTokens: 48000 });
   assert.match(cut.cardText, /含错误字样的行：\n无/);
   assert.doesNotMatch(cut.cardText, /catch \(error\)/);
+});
+
+test("card slicing never splits UTF-16 surrogate pairs", () => {
+  assert.equal(safeSliceStart("a".repeat(3) + "😀b", 4), "aaa");
+  assert.equal(safeSliceEnd("b😀" + "a".repeat(3), 4), "aaa");
+  const card = cardText({
+    toolName: "bash",
+    toolCallId: "surrogate-call",
+    callArguments: { q: "x".repeat(232) + "😀tail" },
+    text: [
+      "a".repeat(319) + "😀head",
+      "error " + "e".repeat(413) + "😀mid",
+      "tail😀" + "z".repeat(399),
+    ].join("\n"),
+    backupPath: "/tmp/secret-user/shadow.txt",
+    recallEnabled: true,
+  });
+  assert.equal(card.isWellFormed(), true);
+  assert.doesNotMatch(card, /secret-user/);
+  assert.match(card, /live_compact_recall/);
+  assert.match(card, /"surrogate-call"/);
+});
+
+test("backup requirement fails closed for persisted sessions by default", () => {
+  assert.equal(resolveRequireBackup(true, {}), true);
+  assert.equal(resolveRequireBackup(false, {}), false);
+  assert.equal(resolveRequireBackup(false, { PI_LIVE_COMPACT_REQUIRE_BACKUP: "1" }), true);
+  assert.equal(resolveRequireBackup(true, { PI_LIVE_COMPACT_REQUIRE_BACKUP: "0" }), false);
+  const previous = process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+  delete process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+  try {
+    assert.deepEqual(applyShadowGate([{ toolCallId: "c1", text: "x" }], () => ({ status: "unavailable" })), []);
+  } finally {
+    if (previous !== undefined) process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP = previous;
+  }
+});
+
+test("estimateTokens matches Unicode CJK regex across BMP and astral edge cases", () => {
+  const re = /[\p{Script=Han}\p{Script=Hangul}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/gu;
+  const legacy = (s) => {
+    let t = s.length / 4;
+    for (const [ch] of s.matchAll(re)) t += 1.5 - ch.length / 4;
+    return Math.ceil(t);
+  };
+  const samples = [
+    "", "ascii only 123", "a\u0305b", "\u1100\u2e80\u3005\u3041\u3099\u30fc\u3400\u4e00\u9fff\uac00\ud7a3",
+    "𠀀𪛖𫝀😀🚀", "混合 text 123 テスト 한글 漢字 \ud800 lone",
+  ];
+  for (const sample of samples) assert.equal(estimateTokens(sample), legacy(sample));
 });

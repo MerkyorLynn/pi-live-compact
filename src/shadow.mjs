@@ -13,6 +13,10 @@ const VERSIONS = ["v3", "v2"];
 const KEY = /^[0-9a-f]{32}$/;
 const ACTIVITY_MARKER = /^([0-9a-f]{32})\.(pin|evict)\.([1-9]\d{0,9})\.[0-9a-f-]{36}$/;
 const PRIVATE_MODES = process.platform !== "win32";
+const LINKLESS_ERROR_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL"]);
+const PRUNE_CACHE_TTL_MS = 60_000;
+const PRUNE_CACHE_MAX_ENTRIES = 4096;
+const dirBytesCache = new Map();
 
 class InvalidRecord extends Error {
   constructor(reason = "invalid_record", toolCallId) {
@@ -179,6 +183,30 @@ export function readShadowRecord({ dir, key, version }, sessionId, { maxBytes = 
   return { ...meta, text, lines, bytes: body.length, ...(legacy ? {} : { path }) };
 }
 
+function writeExclusiveDirect(path, data) {
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(path, flags, 0o600);
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+  let completed = false;
+  try {
+    if (PRIVATE_MODES && (fstatSync(fd).mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    writeFileSync(fd, data);
+    fsyncSync(fd);
+    completed = true;
+    return true;
+  } finally {
+    closeSync(fd);
+    if (!completed) {
+      try { rmSync(path, { force: true }); } catch { /* A later quota pass can reclaim this session. */ }
+    }
+  }
+}
+
 function writeNewFile(path, data) {
   const staging = `${path}.${randomUUID()}`;
   const temp = `${staging}.tmp`;
@@ -197,12 +225,13 @@ function writeNewFile(path, data) {
       linkSync(staging, path);
       return true;
     } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      return false;
+      if (error.code === "EEXIST") return false;
+      if (!LINKLESS_ERROR_CODES.has(error.code)) throw error;
+      return writeExclusiveDirect(path, data);
     }
   } finally {
-    for (const path of [temp, staging]) {
-      try { rmSync(path, { force: true }); } catch { /* A later quota pass can reclaim this session. */ }
+    for (const candidate of [temp, staging]) {
+      try { rmSync(candidate, { force: true }); } catch { /* A later quota pass can reclaim this session. */ }
     }
   }
 }
@@ -212,10 +241,31 @@ function shadowMaxBytes(env = process.env) {
   return Number.isFinite(bytes) && bytes >= 1 ? Math.floor(bytes) : 512 * 1024 * 1024;
 }
 
+function directoryBytes(path, info, forceRefresh, now) {
+  if (!forceRefresh) {
+    const cached = dirBytesCache.get(path);
+    if (cached && cached.dev === info.dev && cached.ino === info.ino
+      && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs
+      && now - cached.ts < PRUNE_CACHE_TTL_MS) {
+      return cached.bytes;
+    }
+  }
+  const bytes = readdirSync(path).reduce((sum, name) => {
+    const file = lstatSync(join(path, name), { throwIfNoEntry: false });
+    return sum + (file?.isFile() ? file.size : 0);
+  }, 0);
+  if (dirBytesCache.size >= PRUNE_CACHE_MAX_ENTRIES && !dirBytesCache.has(path)) {
+    dirBytesCache.delete(dirBytesCache.keys().next().value);
+  }
+  dirBytesCache.set(path, { dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, bytes, ts: now });
+  return bytes;
+}
+
 export function pruneShadow(root, sessionId, turnIndex) {
   const currentKey = sessionKey(sessionId);
   const maxBytes = shadowMaxBytes();
   const directories = [];
+  const now = Date.now();
   let totalBytes = 0;
   try {
     for (const version of VERSIONS) {
@@ -226,10 +276,7 @@ export function pruneShadow(root, sessionId, turnIndex) {
         const path = join(folder, entry.name);
         const info = directoryInfo(path);
         if (!info) continue;
-        const bytes = readdirSync(path).reduce((sum, name) => {
-          const file = lstatSync(join(path, name), { throwIfNoEntry: false });
-          return sum + (file?.isFile() ? file.size : 0);
-        }, 0);
+        const bytes = directoryBytes(path, info, entry.name === currentKey, now);
         totalBytes += bytes;
         if (entry.name !== currentKey) directories.push({ path, key: entry.name, info, bytes });
       }
@@ -245,9 +292,10 @@ export function pruneShadow(root, sessionId, turnIndex) {
       try {
         release = activityMarker(activityDir, key, "evict");
         if (activeKeys(activityDir, "pin", key).size) continue;
-        const now = directoryInfo(path);
-        if (!now || now.ino !== info.ino || now.mtimeMs !== info.mtimeMs) continue;
+        const currentInfo = directoryInfo(path);
+        if (!currentInfo || currentInfo.ino !== info.ino || currentInfo.mtimeMs !== info.mtimeMs) continue;
         rmSync(path, { recursive: true, force: true });
+        dirBytesCache.delete(path);
         totalBytes -= bytes;
         logEvent({ event: "shadow_eviction", result: "removed", bytes, totalBytes, turnIndex });
       } catch {

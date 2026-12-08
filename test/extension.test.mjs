@@ -340,3 +340,82 @@ test("Billion keeps existing cards readable and pins their session without creat
     assert.ok(existsSync(first.path));
   } finally { hooks.session_shutdown({}, ctx); }
 });
+
+test("persisted session fails closed when shadow is unavailable unless explicitly opted out", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-lc-unwritable-"));
+  const blocked = join(dir, "not-a-dir");
+  const prevShadow = process.env.PI_LIVE_COMPACT_SHADOW;
+  const prevReq = process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+  t.after(() => {
+    process.env.PI_LIVE_COMPACT_SHADOW = prevShadow;
+    if (prevReq === undefined) delete process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+    else process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP = prevReq;
+  });
+  process.env.PI_LIVE_COMPACT_SHADOW = blocked;
+  delete process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP;
+  return import("node:fs").then(({ writeFileSync }) => {
+    writeFileSync(blocked, "blocker");
+    const { handlers, ctx } = setup();
+    assert.equal(handlers.turn_end(boundary(), ctx), undefined);
+    process.env.PI_LIVE_COMPACT_REQUIRE_BACKUP = "0";
+    assert.equal(handlers.turn_end(boundary(), ctx)?.entries.length, 2);
+  });
+});
+
+test("cards omit absolute shadow path when live_compact_recall is registered", (t) => {
+  const prev = process.env.PI_LIVE_COMPACT_RECALL;
+  process.env.PI_LIVE_COMPACT_RECALL = "1";
+  t.after(() => {
+    if (prev === undefined) delete process.env.PI_LIVE_COMPACT_RECALL;
+    else process.env.PI_LIVE_COMPACT_RECALL = prev;
+  });
+  const { handlers, ctx } = setup();
+  const res = handlers.turn_end(boundary(), ctx);
+  assert.equal(res.entries.length, 2);
+  for (const edit of res.entries) {
+    const text = edit.replacement.content.at(-1).text;
+    assert.doesNotMatch(text, new RegExp(process.env.PI_LIVE_COMPACT_SHADOW.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(text, /live_compact_recall/);
+  }
+});
+
+test("multi-message projection entry does not falsely blacklist an applied card", () => {
+  const { handlers, ctx } = setup();
+  const first = handlers.turn_end(boundary({ turnIndex: 1 }), ctx);
+  assert.equal(first.entries.length, 2);
+  const replacements = new Map(first.entries.map((e) => [e.targetId, e.replacement.content]));
+  const expanded = contextEntries().map((entry) => replacements.has(entry.sourceEntry.id)
+    ? {
+      ...entry,
+      messages: [
+        { ...entry.messages[0], content: replacements.get(entry.sourceEntry.id) },
+        { role: "custom", content: [{ type: "text", text: "trailing projection note" }] },
+      ],
+    }
+    : entry);
+  const before = loggedEvents().length;
+  assert.equal(handlers.turn_end(boundary({ turnIndex: 2, context: { contextEntries: expanded } }), ctx), undefined);
+  assert.equal(loggedEvents().slice(before).filter((e) => e.event === "edit_not_applied").length, 0);
+});
+
+test("aborted turn with empty toolResultEntryIds preserves prior unread tool result protection", (t) => {
+  const prevKeep = process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+  const prevSettle = process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
+  process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = "0";
+  process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = "1";
+  t.after(() => {
+    if (prevKeep === undefined) delete process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
+    else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = prevKeep;
+    if (prevSettle === undefined) delete process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
+    else process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = prevSettle;
+  });
+  const { handlers, ctx } = setup();
+  const projection = [user("task"), ...round("old-1"), ...round("unread-1")];
+  const r1 = handlers.turn_end(boundary({ turnIndex: 1, toolResultEntryIds: ["unread-1"], context: { contextEntries: projection } }), ctx);
+  assert.deepEqual(r1.entries.map((e) => e.targetId), ["old-1"]);
+  const afterR1 = projection.map((entry) => entry.sourceEntry.id === "old-1"
+    ? { ...entry, messages: [{ ...entry.messages[0], content: r1.entries[0].replacement.content }] }
+    : entry);
+  assert.equal(handlers.turn_end(boundary({ turnIndex: 2, outcome: "aborted", toolResultEntryIds: [], context: { contextEntries: afterR1 } }), ctx), undefined);
+  assert.equal(handlers.agent_before_settle({ outcome: "completed", entries: [], context: { contextEntries: afterR1 } }, ctx), undefined);
+});

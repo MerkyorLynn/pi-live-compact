@@ -1,4 +1,4 @@
-import { applyShadowGate, estimateTokens, isCard, renderCut, resolveStartTokens, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, isCard, renderCut, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { billionOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
 import { hasShadowSession, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
@@ -36,7 +36,7 @@ function sessionState(sessionId) {
   return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
 }
 
-function evaluate(event, ctx, items, state, log, isTurn) {
+function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   if (event.entries.some((entry) => entry.type === "compaction")) return { reason: "proposed_compaction" };
   const usage = ctx.getContextUsage?.();
   if (!items.length) return { reason: "empty_projection" };
@@ -63,6 +63,7 @@ function evaluate(event, ctx, items, state, log, isTurn) {
     log({ event: "shadow", result: "unavailable", reason: persisted ? "session_not_pinned" : "session_not_persisted" });
   }
   let wroteBackup = false;
+  const requireBackup = resolveRequireBackup(persisted);
   const accepted = applyShadowGate(candidates, (cut) => {
     const backup = state.releaseShadow
       ? rememberOriginal(cut, state.sessionId, state.shadowPath, { turnIndex: state.turnIndex, deferPrune: true })
@@ -70,8 +71,8 @@ function evaluate(event, ctx, items, state, log, isTurn) {
     if (backup.status === "stored") wroteBackup = true;
     if (backup.status === "mismatch") state.excluded.add(cut.targetId);
     return backup;
-  }).flatMap((cut) => {
-    const finished = cut.backup.path ? renderCut(cut, cut.backup.path) : cut;
+  }, requireBackup).flatMap((cut) => {
+    const finished = cut.backup.path ? renderCut(cut, cut.backup.path, { recallEnabled }) : cut;
     return finished ? [finished] : [];
   });
   if (wroteBackup) pruneShadow(state.shadowPath, state.sessionId, state.turnIndex);
@@ -80,6 +81,7 @@ function evaluate(event, ctx, items, state, log, isTurn) {
 
 export default function piLiveCompact(pi) {
   let state = sessionState();
+  const recallEnabled = process.env.PI_LIVE_COMPACT_RECALL === "1";
   const log = (event) => logEvent({ turnIndex: state.turnIndex, ...event });
 
   function switchSession(sessionId) {
@@ -123,7 +125,7 @@ export default function piLiveCompact(pi) {
   });
   pi.on("session_compact_failed", (event) => {
     log({ event: "compact_failed", reason: event?.reason || "unknown", aborted: event?.aborted === true,
-      willRetry: event?.willRetry === true, error: String(event?.errorMessage || "").slice(0, 500) });
+      willRetry: event?.willRetry === true, error: safeSliceStart(String(event?.errorMessage || ""), 500) });
   });
 
   function boundary(event, ctx, kind) {
@@ -146,18 +148,32 @@ export default function piLiveCompact(pi) {
       pinCurrentSession(ctx);
 
       const items = itemsFromProjection(projection);
-      const byId = new Map(items.map((item) => [item.sourceId, item.message]));
+      const byId = new Map();
+      for (const item of items) {
+        let list = byId.get(item.sourceId);
+        if (!list) {
+          list = [];
+          byId.set(item.sourceId, list);
+        }
+        list.push(item.message);
+      }
       if (isTurn && event.toolResultEntryIds.some((id) => !projection.some((entry) => (entry.sourceEntry?.id || entry.sourceId) === id))) {
         log({ event: "shape_mismatch", reason: "tool_result_not_projected", boundary: kind });
         return;
       }
+      const turnSkipReason = isTurn
+        ? (event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
+          : event.message?.stopReason === "length" ? "stop_length" : undefined)
+        : undefined;
       if (isTurn) {
-        state.unread = event.toolResultEntryIds;
+        state.unread = turnSkipReason
+          ? [...new Set([...state.unread.filter((id) => byId.has(id)), ...event.toolResultEntryIds])]
+          : [...event.toolResultEntryIds];
         state.awaitLocalTurn = false;
       }
       for (const targetId of state.pending) {
-        const message = byId.get(targetId);
-        if (message?.role === "toolResult" && isCard(message.content)) {
+        const messages = byId.get(targetId);
+        if (messages?.some((message) => message?.role === "toolResult" && isCard(message.content))) {
           state.missed.delete(targetId);
           continue;
         }
@@ -169,10 +185,8 @@ export default function piLiveCompact(pi) {
       state.pending = [];
 
       if (isTurn) {
-        const reason = event.outcome && event.outcome !== "completed" ? `outcome_${event.outcome}`
-          : event.message?.stopReason === "length" ? "stop_length" : undefined;
-        if (reason) {
-          log({ event: "turn", result: "skip", reason });
+        if (turnSkipReason) {
+          log({ event: "turn", result: "skip", reason: turnSkipReason });
           return;
         }
       } else if (event.outcome === "aborted") {
@@ -180,7 +194,7 @@ export default function piLiveCompact(pi) {
       }
 
       const started = performance.now();
-      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn);
+      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
       const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
@@ -210,5 +224,5 @@ export default function piLiveCompact(pi) {
   if (process.env.PI_LIVE_COMPACT_SETTLE_SWEEP === "1") {
     pi.on("agent_before_settle", (event, ctx) => boundary(event, ctx, "settle"));
   }
-  if (process.env.PI_LIVE_COMPACT_RECALL === "1") pi.registerTool(createRecallTool());
+  if (recallEnabled) pi.registerTool(createRecallTool());
 }

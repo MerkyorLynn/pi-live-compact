@@ -160,3 +160,45 @@ test("a failed rename cleans temporary artifacts", () => {
   assert.equal(child.stdout.trim(), "unavailable");
   assert.deepEqual(readdirSync(join(root, "v3", sha256("session").slice(0, 32))), []);
 });
+
+test("falls back to exclusive direct write when linkSync reports a linkless filesystem", () => {
+  for (const code of ["ENOTSUP", "EPERM"]) {
+    const root = mkdtempSync(join(tmpdir(), `pi-lc-shadow-linkless-${code}-`));
+    const source = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      fs.linkSync = () => { throw Object.assign(new Error("no hard links"), { code: ${JSON.stringify(code)} }); };
+      syncBuiltinESMExports();
+      const { rememberOriginal } = await import(${JSON.stringify(new URL("../src/shadow.mjs", import.meta.url).href)});
+      const a = rememberOriginal({ targetId: "same", toolCallId: "same", toolName: "bash", text: "linkless body" }, "session", process.argv[1]);
+      const b = rememberOriginal({ targetId: "same", toolCallId: "same", toolName: "bash", text: "linkless body" }, "session", process.argv[1]);
+      const c = rememberOriginal({ targetId: "same", toolCallId: "same", toolName: "bash", text: "mutated body" }, "session", process.argv[1]);
+      console.log(JSON.stringify([a.status, b.status, c.status, a.path]));
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, root], { encoding: "utf8", timeout: 5000 });
+    assert.equal(child.status, 0, child.stderr);
+    const [first, second, third, savedPath] = JSON.parse(child.stdout.trim());
+    assert.deepEqual([first, second, third], ["stored", "exists", "mismatch"]);
+    assert.equal(readFileSync(savedPath, "utf8"), "linkless body");
+    if (process.platform !== "win32") assert.equal(statSync(savedPath).mode & 0o777, 0o600);
+    const files = readdirSync(dirname(savedPath));
+    assert.equal(files.length, 2);
+  }
+});
+
+test("pruneShadow caches unchanged sibling sessions and still evicts when growth crosses limit", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-lc-shadow-cache-"));
+  const oldA = rememberOriginal(cut("a", "a".repeat(8192)), "old-a", root);
+  utimesSync(dirname(oldA.path), new Date(1000), new Date(1000));
+  const previous = process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB;
+  process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB = "0.020";
+  try {
+    assert.equal(rememberOriginal(cut("c1", "c".repeat(4096)), "current", root).status, "stored");
+    assert.equal(existsSync(oldA.path), true);
+    assert.equal(rememberOriginal(cut("c2", "c".repeat(12288)), "current", root).status, "stored");
+    assert.equal(existsSync(oldA.path), false);
+  } finally {
+    if (previous === undefined) delete process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB;
+    else process.env.PI_LIVE_COMPACT_SHADOW_MAX_MB = previous;
+  }
+});

@@ -1,3 +1,13 @@
+## 0.1.7 - 2026-12-08
+
+- **默认 fail-closed 备份（持久化会话）**：未设置 `PI_LIVE_COMPACT_REQUIRE_BACKUP` 时，持久化会话在备份不可用时默认拒切以保留原文；内存会话继续不落盘且允许切割。显式设 `0` 可放行无备份切割，设 `1` 强制所有会话要求备份。
+- **无硬链文件系统安全回退**：`writeNewFile()` 在 `linkSync` 返回 `EPERM`/`ENOTSUP`/`EOPNOTSUPP`/`EXDEV`/`ENOSYS`/`EINVAL` 时，回退为 `O_CREAT|O_EXCL|O_NOFOLLOW` + `0600` + `fsync`，失败清理残缺文件。
+- **卡片截断与路径脱敏**：`cardText()` 与错误日志采用 UTF-16 代理对安全截断（`safeSliceStart`/`safeSliceEnd`）；启用 `PI_LIVE_COMPACT_RECALL=1` 时卡片省略宿主机绝对备份路径，改引导 `live_compact_recall` 按 `toolCallId` 取回。
+- **热路径性能优化**：`estimateTokens()` 采用 `HAS_NON_LATIN1` O(1) 快路径 + 整数四分位 `charCodeAt` 扫描（全 `1,112,064` Unicode 标量值精确一致，2 MB 中文提速 `12.3×`、纯 ASCII 保持 `0.000 ms`）；`pruneShadow()` 对未变化的历史会话目录按 `(dev, ino, mtimeMs, ctimeMs)` + 60 s TTL 缓存字节数（5,000 文件 × 20 轮热扫描提速 `19.4×`）。
+- **召回增强与扫描预算**：`recallShadow()` 的 `pattern` 搜索返回最多 5 条 1-based 命中行号与代理对安全预览（`matchLines`/`moreMatches`，保留多行正则命中并规避 VM 跨 realm 数组原型），并增加 `64 MiB` 累计扫描字节上限（`scanTruncated`/`scannedBytes`）。
+- **边界状态修复**：`byId` 按 `sourceId` 保存消息数组避免多消息投影误触发 `edit_not_applied` 黑名单；`aborted`/`error`/`length` 轮合并保留 `state.unread` 而非清空。
+- **GLM‑5.3 Flash 同口径固定 20 题实测（Pi 1.7.0）**：`0.1.7`（默认 48k）通过 **12/20 整题**、**371/391 Rubric（94.9%）**、Reward **18.8593**、缓存命中 **98.21%**，相对同日配对原版 Pi（`8/20`、`351/391`、`17.8690`）**+4 整题、+20 Rubric**，相对 `0.1.6`（`10/20`、`353/391`）**+2 整题、+18 Rubric**；`35/35` 份 v3 备份逐字节校验通过。
+
 ## 0.1.6 - 2026-11-29
 
 - Billion 接管时停止新的本地小切，保留存量备份的只读恢复。
