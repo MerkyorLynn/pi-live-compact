@@ -1,5 +1,7 @@
 # Pi Live Compact
 
+> **姐妹项目**：如果你在使用 **DSH（DeepSeek Harness）**，请前往 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)（`v1.1.17`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
+
 ![Pi Live Compact 0.1.8 三模型固定 20 题汇总（HY4 Flash + GLM-5.3 Flash + STEP-5，60 题）](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/main/docs/benchmark-pi-0.1.8.png)
 
 Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑5 (`1M`)** 以相同题序、夹具和锁定评分器各完成 20 道 WebUniverse（合计 **60 题 / 1,173 项 Rubric**，单臂连续持久化会话，全部 `60/60 clean`，`124/124` 份 v3 备份逐字节校验通过）：
@@ -23,7 +25,16 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑
 
 边做边压的 Pi 扩展。一轮结束就检查已经持久化的旧工具结果。够长就在本机收成卡片，不调用模型。切点前面的原文不动；窗口低于高压线（默认 `85%`，并预留 `24,576` token 余量）时完整保护当前用户任务、下一题首轮单批收起已完结旧任务；达到高压线时自动放开并保留最近 3 个工具轮原文。
 
-这个扩展和 DSH 使用相同的“本地小切、不调用模型”方向，但运行在 Pi 自己的 `turn_end` / `context_edit` 接口上，版本和数据都独立维护。
+## 姐妹项目
+
+**Live Compact** 系列目前面向两个宿主分别提供原生实现，共享“每轮结束后本机就地小切、不调用模型、保留切点前 KV 缓存前缀、切前落盘原子备份且失败拒切”的核心设计，各自适配宿主协议，版本、代码与测评数据独立维护：
+
+| 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
+| --- | --- | :---: | --- | --- | --- |
+| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **[DSH Live Compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.17` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.17` | 整题 `49/60`（持平）、Rubric `1,154/1,173`（+13）、总墙钟 `16,527.3 s`（−87.0 s）、58 刀切 `492.7k`（[报告](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md)） |
+
+> 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 
 Pi 自己的压缩要等到窗口快满，再调一次模型写摘要。这个扩展不替换那一次大压缩。它只在每轮结束时，按自适应护栏把已结束的旧长工具结果收成卡片。
 
