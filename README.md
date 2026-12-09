@@ -1,12 +1,18 @@
 # Pi Live Compact
 
-![GLM‑5.3 Flash 固定 20 题：原版 Pi、0.1.5、0.1.6 与 0.1.7 默认 48k](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/v0.1.7/docs/benchmark-pi-glm53-0.1.7.png)
+![Pi Live Compact 0.1.8 双模型固定 20 题汇总（GLM-5.3 Flash + STEP-5，40 题）](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/v0.1.8/docs/benchmark-pi-0.1.8.png)
 
-Pi 1.7.0 上，GLM‑5.3 Flash 以相同题序、夹具和评分器完成 20 道 WebUniverse（单臂连续持久化会话）。**0.1.7（默认 48k）**通过 **12/20 整题（60.0%）**、**371/391 Rubric（94.9%）**、Reward **18.8593**、缓存命中 **98.21%**，`35/35` 份 v3 备份逐字节校验通过；对比同日配对原版 Pi（**8/20**、**351/391**、Reward `17.8690`）为 **+4 整题、+20 Rubric（8 胜 2 负 10 平）**，对比 0.1.6 默认 48k（**10/20**、**353/391**）为 **+2 整题、+18 Rubric**。48k 两轮均值（0.1.6 + 0.1.7，40 题）为 **11.0/20、362.0/391**（原版 Pi 两轮均值为 `8.0/20、347.0/391`）。[逐题 Markdown](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.7/docs/benchmark-pi-glm53-0.1.7.md) · [结构化 JSON 与微基准](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.7/docs/benchmark-pi-glm53-0.1.7.json)
+Pi 1.7.0 上，**GLM‑5.3 Flash (`200K`)** 与 **STEP‑5 (`1M`)** 以相同题序、夹具和锁定评分器各完成 20 道 WebUniverse（合计 **40 题 / 782 项 Rubric**，单臂连续持久化会话，全部 `40/40 clean`，`84/84` 份 v3 备份逐字节校验通过）：
 
-> 耗时说明：0.1.7 总墙钟为 `3,979.5 s`（`scoredWall 3,959.4 s`，评分 `403.4 s` vs 原版 `382.5 s`），主因模型多执行 `+104` 次调用（`443` vs `339`）、多输出 `+47,107` token 及晚间 API 单步延迟（`8.03` vs `5.16 s/步`）；插件 443 步边界评估累计仅 `0.97 s`（35 刀小切边界 `580.0 ms`）。
+- **双模型合计（40 题）**：**0.1.8（自适应任务护栏）**整题 **`23/40`**（与原版 Pi `23/40` 持平）、Rubric **`740/782 (94.6%)`**（较原版 **`+14`**）、Reward **`37.7184`**（**`+0.6017`**）；总 Prompt token 降至 **`63.2M`**（较原版 **`−45.8%`**、较 `0.1.7` **`−60.2%`**），总输出 **`316.7k`**（**`−23.4%` / `−47.7%`**），总调用 **`586`** 步（**`−17.0%` / `−30.2%`**）；同任务重读已裁文件 **`75 → 0`**，同任务小切 **`139 → 2`**，批次数 **`93 → 35`**。
+- **GLM‑5.3 Flash (`200K`)**：**`10/20`**（**`+2` vs 原版 `8/20`**）、**`366/391 (93.6%)`**（**`+15`**，7 胜 3 负 10 平）、Reward **`18.5943`**（**`+0.7253`**）、调用 `305` 步（**`−10.0%` vs 原版 / `−31.2%` vs `0.1.7`**）、同任务重复 `read` **`10 → 0`**（`0.1.8` 全 3 轮 60 题均值 **`363.0/391`**）。
+- **STEP‑5 (`1M`)**：**`13/20`**、**`374/391 (95.7%)`**（较 `0.1.7` **`+4`**，`#7 12054` 恢复 **`13 → 21/21`**，与原版 `375/391` 仅差 `1` 项）；平均 / 峰值上下文 **`127,545 / 249,995`**（较原版 **`−47.4% / −48.9%`**、较 `0.1.7` **`−58.6% / −57.4%`**），总 Prompt **`35.7M`（`−59.8%`）**，输出 **`158.4k`（`−41.1%`）**，同任务小切 **`109 → 0`**、重读已裁 **`73 → 0`**、`grep` **`32 → 0`**。
 
-历史报告包括 [0.1.6 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.7/docs/benchmark-pi-glm53-0.1.6.json)（`0.1.6` 显式 20k 为 `6/20`、`356/391`）、[0.1.5 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.7/docs/benchmark-pi-glm53-three-way-0.1.5.json)和 [0.1.5 发布评测](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
+[0.1.8 双模型逐题 Markdown](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-0.1.8.md) · [结构化 JSON](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-0.1.8.json) · [GLM-5.3 对照图](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.8.png) · [STEP-5 对照图](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-step5-0.1.8.png)
+
+> 耗时与缓存说明：0.1.8 于 `2026-12-09` 午间直连完成（586 步仅 3 次自动重试），单步模型延迟高于 `12-08` 晚间基线（GLM `10.63` vs `5.16 s/步`，STEP-5 `18.51` vs `9.31 s/步`），总墙钟 `9,235.6 s`（GLM `3,629.6 s` 较 `0.1.7` 快 `8.8%`，STEP-5 `5,606.0 s`）；插件 586 步边界评估累计仅 **`1.85 s`**（较 `0.1.7` 降 `41.1%`）。原始缓存命中 `96.05%`（GLM `95.36%`、STEP-5 `96.58%`），主因 `cacheRead` 缩水 `47.5%` 及午间少量上游整段分片冷启（剔除 `cr=0` 冷启后 GLM `97.58%`、STEP-5 `97.77%`）。
+
+历史报告包括 [0.1.7 GLM-5.3 报告](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.7.md)（`12/20`、`371/391`，含微基准）、[0.1.6 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.6.json)（`0.1.6` 显式 20k 为 `6/20`、`356/391`）、[0.1.5 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-three-way-0.1.5.json)和 [0.1.5 发布评测](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
 
 0.1.4 GLM-5.3 Flash 历史报告： [原对照图](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png) · [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
 
@@ -14,11 +20,11 @@ Pi 1.7.0 上，GLM‑5.3 Flash 以相同题序、夹具和评分器完成 20 道
 
 历史模型记录： [STEP5](docs/benchmark-pi-step5-2026-11-14.md) · [DeepSeek V4.1 Flash](docs/benchmark-pi-dsv41-2026-11-14.md) · [旧 GLM 记录（非本版发布证据）](docs/benchmark-pi-glm53-2026-11-14.md)
 
-边做边压的 Pi 扩展。一轮结束就检查已经持久化的旧工具结果。够长就在本机收成卡片，不调用模型。切点前面的原文不动，最近 3 个工具轮保留原文。
+边做边压的 Pi 扩展。一轮结束就检查已经持久化的旧工具结果。够长就在本机收成卡片，不调用模型。切点前面的原文不动；窗口低于高压线（默认 `85%`，并预留 `24,576` token 余量）时完整保护当前用户任务、下一题首轮单批收起已完结旧任务；达到高压线时自动放开并保留最近 3 个工具轮原文。
 
 这个扩展和 DSH 使用相同的“本地小切、不调用模型”方向，但运行在 Pi 自己的 `turn_end` / `context_edit` 接口上，版本和数据都独立维护。
 
-Pi 自己的压缩要等到窗口快满，再调一次模型写摘要。这个扩展不替换那一次大压缩。它只在每轮结束时，把三轮以前的长工具结果收成卡片。
+Pi 自己的压缩要等到窗口快满，再调一次模型写摘要。这个扩展不替换那一次大压缩。它只在每轮结束时，按自适应护栏把已结束的旧长工具结果收成卡片。
 
 ## Billion Context 兼容
 
@@ -45,7 +51,7 @@ pi install git:github.com/MerkyorLynn/pi-live-compact
 ## 怎么切
 
 1. 默认起切线为窗口的 25%，上限 4.8 万、下限 1000 token。`PI_LIVE_COMPACT_START` 支持绝对值 `20000` 或窗口百分比 `10%`。usage 或窗口未知时保留原文。
-2. 最近 3 个已经结束的工具轮留原文，同一条用户消息里的更早工具轮可以切。当步工具结果在模型首读前完整保留。可用 `PI_LIVE_COMPACT_GUARD_USER_SPANS=1` 冻结最近 user span。
+2. **自适应当前用户任务护栏**：高压放开线为 `min(floor(W × 0.85), max(startTokens, W − 24,576))`（如 `200K → 170k`、`1M → 850k`、`32K → 8k`）。低于该线时默认 `guardUserSpans = 1`，完整保护当前未结束任务，并在下一条用户消息的首个 `turn_end` 一次性清空上一已完结任务的合格长结果（避免 `1M` 大窗口下同任务误切与二次缓存失效）；达到高压线时自动放开 `guardUserSpans = 0` 并保留最近 3 个工具轮原文。显式设置 `PI_LIVE_COMPACT_GUARD_USER_SPANS` 或 `PI_LIVE_COMPACT_KEEP_ROUNDS` 始终优先；当步未读工具结果在模型首读前始终完整保留。
 3. 更早的工具结果少于 1000 token 就跳过，不回头凑。
 4. 同一工具轮里每个符合条件的长结果都可以切；`read` 不再阻塞旁边的 `bash` 或其它结果。
 5. 卡片保留调用参数、开头、末尾摘录和原文取回方式，并保留图片块。普通 `read` 结果省略错误行摘录。标记「只留指针」的 3.2 万 token 阈值只影响措辞。每刀至少节省 200 个估算 token。
@@ -57,11 +63,14 @@ pi install git:github.com/MerkyorLynn/pi-live-compact
 
 POSIX 上备份目录使用 `0700`，文件使用 `0600`。Windows 无 ACL 保护，请把备份放在可信用户目录下。空间不足时按目录修改时间淘汰非活动会话，保护本机 Pi 进程仍在使用的会话。如果活动会话已超过配额，会记录超限并在后续写入时重试。重新打开旧会话时，其卡片引用的文件可能已经被淘汰。
 
-事件日志写到 `~/.pi/agent/live-compact/events.jsonl`。每刀记录目标、工具名、备份状态、原文和卡片的估算 token，以及切点后的文本 token 估算。日志轮换保留当前文件和 `.1`。可用 Pi 的会话条目区分提案和已落地的 `context_edit`。
+事件日志写到 `~/.pi/agent/live-compact/events.jsonl`。每轮记录 `pressureTokens` 与 `guardUserSpans`；每刀记录目标、工具名、备份状态、原文和卡片的估算 token，以及切点后的完整尾部长 token 估算（含文本、`toolCall.arguments` 与 `thinking`）。日志轮换保留当前文件和 `.1`。可用 Pi 的会话条目区分提案和已落地的 `context_edit`。
 
 | 环境变量 | 默认 | 用法 |
 | --- | ---: | --- |
-| `PI_LIVE_COMPACT_KEEP_ROUNDS` | 3 | 保留的最近工具轮数，允许 0。模型未读的当步工具结果仍受保护 |
+| `PI_LIVE_COMPACT_START` | 自动（`min(48k, 25%)`） | 起切线，支持绝对 token 数（如 `20000`）或窗口百分比（如 `10%`） |
+| `PI_LIVE_COMPACT_PRESSURE` | 自动（`min(85%, W−24576)`） | 自适应护栏的高压放开线，支持绝对 token 数或窗口百分比（如 `70%`） |
+| `PI_LIVE_COMPACT_GUARD_USER_SPANS` | 自动（`<高压线=1 / ≥高压线=0`） | 显式保护最近 N 条 user span；设为 `0` 退回每轮保留 3 轮的旧策略 |
+| `PI_LIVE_COMPACT_KEEP_ROUNDS` | 3（护栏下旧任务=0） | 高压/无护栏时保留的最近工具轮数；显式设置后同时作用于已完结旧任务 |
 | `PI_LIVE_COMPACT_KEEP_TOKENS` | 0 | 保留区工具结果的文本 token 预算，0 为无限制。保留轮数大于 0 时至少保留最新轮 |
 | `PI_LIVE_COMPACT_CHUNK_MIN` | 1000 | 普通结果的最小估算 token 数 |
 | `PI_LIVE_COMPACT_REQUIRE_BACKUP` | 自动（持久化=1 / 内存=0） | 默认持久化会话无备份时拒切；设为 `0` 允许无备份切割，设为 `1` 强制所有会话要求备份 |
