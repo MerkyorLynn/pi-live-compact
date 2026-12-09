@@ -25,7 +25,7 @@ for (const pairs of [0, 1000]) {
           writeFileSync(file + ".meta.json", "{}");
         }
         Object.assign(process.env, { PI_LIVE_COMPACT_SHADOW: root, PI_LIVE_COMPACT_LOG: join(root, "events"),
-          PI_LIVE_COMPACT_START: "20000", PI_LIVE_COMPACT_KEEP_ROUNDS: "3" });
+          PI_LIVE_COMPACT_START: "20000", PI_LIVE_COMPACT_GUARD_USER_SPANS: "0", PI_LIVE_COMPACT_KEEP_ROUNDS: "3" });
         const hooks = {};
         versions[version]({ on: (name, fn) => { hooks[name] = fn; } });
         const ctx = { sessionManager: { getSessionId: () => "current", isPersisted: () => true },

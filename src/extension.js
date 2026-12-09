@@ -1,4 +1,4 @@
-import { applyShadowGate, estimateTokens, isCard, renderCut, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { billionOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
 import { hasShadowSession, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
@@ -21,13 +21,36 @@ function projectionHasCompaction(entries, items) {
     || items.some(({ message }) => message.role === "compactionSummary" || message.role === "branchSummary");
 }
 
+function messageTokens(message) {
+  const content = message?.content;
+  if (typeof content === "string") return estimateTokens(content);
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const block of content) {
+    if (!block) continue;
+    if (block.type === "text" && typeof block.text === "string") total += estimateTokens(block.text);
+    else if (block.type === "thinking" && typeof block.thinking === "string") total += estimateTokens(block.thinking);
+    else if (block.type === "toolCall") {
+      total += estimateTokens(block.name);
+      if (block.arguments !== undefined) {
+        try {
+          total += estimateTokens(JSON.stringify(block.arguments));
+        } catch {
+          // Non-serializable arguments stay excluded from telemetry estimates.
+        }
+      }
+    }
+  }
+  return total;
+}
+
 function tailEstimates(items, accepted) {
   const cards = new Map(accepted.map((cut) => [cut.index, cut.cardText]));
   const tails = new Map();
   let tokens = 0;
   for (let index = items.length - 1; index >= accepted[0].index; index--) {
     if (cards.has(index)) tails.set(index, tokens);
-    tokens += estimateTokens(cards.get(index) ?? textOf(items[index].message.content));
+    tokens += cards.has(index) ? estimateTokens(cards.get(index)) : messageTokens(items[index].message);
   }
   return tails;
 }
@@ -55,8 +78,13 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   for (const entry of event.entries) {
     if (entry.type === "context_edit") excluded.add(entry.targetId);
   }
+  const pressureTokens = resolvePressureTokens(usage.contextWindow, startTokens);
+  const guardUserSpans = resolveGuardUserSpans(process.env, {
+    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens,
+  });
   const candidates = selectCuts(items, {
-    totalTokens: usage.tokens, startTokens, bigGate: Infinity, compacted, excluded,
+    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens, guardUserSpans,
+    bigGate: Infinity, compacted, excluded,
   });
   const persisted = ctx.sessionManager?.isPersisted?.() !== false;
   if (!state.releaseShadow && candidates.length) {
@@ -76,7 +104,7 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
     return finished ? [finished] : [];
   });
   if (wroteBackup) pruneShadow(state.shadowPath, state.sessionId, state.turnIndex);
-  return { reason: "evaluated", usage, startTokens, candidates: candidates.length, accepted };
+  return { reason: "evaluated", usage, startTokens, pressureTokens, guardUserSpans, candidates: candidates.length, accepted };
 }
 
 export default function piLiveCompact(pi) {
@@ -194,11 +222,12 @@ export default function piLiveCompact(pi) {
       }
 
       const started = performance.now();
-      const { reason, usage, startTokens, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
+      const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
       const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
-        startTokens: startTokens ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
+        startTokens: startTokens ?? null, pressureTokens: Number.isFinite(pressureTokens) ? pressureTokens : null,
+        guardUserSpans: guardUserSpans ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
         elapsedMs: performance.now() - started,
       });
       if (!accepted.length) return;

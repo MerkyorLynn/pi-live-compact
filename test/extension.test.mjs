@@ -9,6 +9,7 @@ const root = mkdtempSync(join(tmpdir(), "pi-lc-extension-"));
 process.env.PI_LIVE_COMPACT_SHADOW = join(root, "shadow");
 process.env.PI_LIVE_COMPACT_LOG = join(root, "events.jsonl");
 process.env.PI_LIVE_COMPACT_START = "20000";
+process.env.PI_LIVE_COMPACT_GUARD_USER_SPANS = "0";
 
 function user(id) {
   return { sourceEntry: { id: `user-${id}` }, messages: [{ role: "user", content: id }] };
@@ -418,4 +419,33 @@ test("aborted turn with empty toolResultEntryIds preserves prior unread tool res
     : entry);
   assert.equal(handlers.turn_end(boundary({ turnIndex: 2, outcome: "aborted", toolResultEntryIds: [], context: { contextEntries: afterR1 } }), ctx), undefined);
   assert.equal(handlers.agent_before_settle({ outcome: "completed", entries: [], context: { contextEntries: afterR1 } }, ctx), undefined);
+});
+
+test("default adaptive guard skips active single-user task below pressure, batches completed task on next user, and cuts inside active task at pressure", (t) => {
+  const prevGuard = process.env.PI_LIVE_COMPACT_GUARD_USER_SPANS;
+  const prevStart = process.env.PI_LIVE_COMPACT_START;
+  delete process.env.PI_LIVE_COMPACT_GUARD_USER_SPANS;
+  delete process.env.PI_LIVE_COMPACT_START;
+  t.after(() => {
+    if (prevGuard === undefined) delete process.env.PI_LIVE_COMPACT_GUARD_USER_SPANS;
+    else process.env.PI_LIVE_COMPACT_GUARD_USER_SPANS = prevGuard;
+    if (prevStart === undefined) delete process.env.PI_LIVE_COMPACT_START;
+    else process.env.PI_LIVE_COMPACT_START = prevStart;
+  });
+  const { handlers, ctx } = setup();
+  const oneTask = [user("t1"), ...round("a1"), ...round("a2"), ...round("a3"), ...round("a4"), ...round("a5")];
+  const lowCtx = { ...ctx, getContextUsage: () => ({ tokens: 100_000, contextWindow: 1_000_000 }) };
+  // Below 85% (850k): active single-user task stays verbatim (zero mid-task rereads).
+  assert.equal(handlers.turn_end(boundary({ turnIndex: 1, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), lowCtx), undefined);
+  // Once user sends t2, entire completed t1 is flushed in one batch while t2 stays raw.
+  const twoTasks = [...oneTask, user("t2"), ...round("b1"), ...round("b2"), ...round("b3"), ...round("b4")];
+  const r2 = handlers.turn_end(boundary({ turnIndex: 2, toolResultEntryIds: ["b4"], context: { contextEntries: twoTasks } }), lowCtx);
+  assert.deepEqual(r2.entries.map((e) => e.targetId), ["a1", "a2", "a3", "a4", "a5"]);
+  // At >= 85% pressure (850k): relaxes guard and compacts old rounds inside active task (keeping latest 3).
+  const highCtx = { ...ctx, getContextUsage: () => ({ tokens: 850_000, contextWindow: 1_000_000 }) };
+  const r3 = handlers.turn_end(boundary({ turnIndex: 3, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), highCtx);
+  assert.deepEqual(r3.entries.map((e) => e.targetId), ["a1", "a2"]);
+  const lastTurn = loggedEvents().filter((e) => e.event === "turn").at(-1);
+  assert.equal(lastTurn.guardUserSpans, 0);
+  assert.equal(lastTurn.pressureTokens, 850_000);
 });
