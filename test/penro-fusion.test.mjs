@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -27,7 +27,13 @@ function setup(t, env = {}) {
   for (const k of Object.keys(initial)) if (k.startsWith("PI_LIVE_COMPACT_")) delete process.env[k];
   for (const [k, v] of Object.entries(overrides)) process.env["PI_LIVE_COMPACT_" + k] = v;
   const hooks = {}, tools = {}, entries = [];
-  piLiveCompact({ on(name, fn) { hooks[name] = fn; }, registerTool(tool) { tools[tool.name] = tool; } });
+  const commands = {}, peers = { tools: [], commands: [] };
+  piLiveCompact({
+    on(name, fn) { hooks[name] = fn; },
+    registerTool(tool) { tools[tool.name] = tool; },
+    registerCommand(name, command) { commands[name] = command; },
+    getAllTools: () => peers.tools, getCommands: () => peers.commands,
+  });
   t.after(() => {
     hooks.session_shutdown();
     for (const k of Object.keys(process.env)) if (k.startsWith("PI_LIVE_COMPACT_")) delete process.env[k];
@@ -56,7 +62,8 @@ function setup(t, env = {}) {
       entry.messages = edit.replacement ? [{ ...entry.messages[0], content: edit.replacement.content }] : [];
     }
   };
-  return { hooks, tools, entries, user, assistant, result, round, boundary, notice, execute, apply, shadow, ctx, log };
+  const command = args => commands["live-compact"].handler(args, ctx);
+  return { command, peers, root, hooks, tools, entries, user, assistant, result, round, boundary, notice, execute, apply, shadow, ctx, log };
 }
 
 test("Classic registers only original hooks and preserves the adaptive task boundary", t => {
@@ -412,4 +419,227 @@ test("small adjacent groups may fund one summary while both IDs remain visible",
   ] }, "tool");
   f.result("tool", response.content, toolName);
   assert.equal(f.boundary("tool").entries.length, 2);
+});
+
+const summary = (id, length = 100) => text("fact ".repeat(length) + "\n[shadow:fold:" + id + "]\n<penro_directory>\n</penro_directory>");
+async function submit(f, changes, id = "tool") {
+  f.assistant(id, [call(id, toolName)]);
+  const response = await f.execute({ action: "fold", changes }, id);
+  f.result(id, response.content, toolName);
+  const assistant = f.entries.at(-2).messages[0];
+  assistant.usage = { input: 100, cacheRead: 300, output: 125 };
+  return { drafts: f.boundary(id).entries, queued: response.details.queued, assistant };
+}
+
+test("pure deletion archives all messages, charges projected savings and guards only a stale threshold", async t => {
+  const f = setup(t);
+  history(f);
+  assert.match(f.notice(), /ritem0/);
+  const original = f.entries.slice(1, 3).flatMap(row => row.messages);
+  const { drafts, queued, assistant } = await submit(f, [{ start_id: "ritem0", text: null }]);
+  assert.deepEqual(drafts.map(d => [d.targetId, d.replacement]), [["item0", null], ["resitem0", null]]);
+  const [ref] = [...shadowRecords("test", f.shadow)];
+  assert.deepEqual(JSON.parse(readShadowRecord(ref, "test").text), original);
+  assert.ok((await f.execute({ action: "read", target: queued[0] + "#L1-L8" })).details.bytes);
+  f.apply(drafts);
+  const guard = (reason, ...entries) => f.hooks.session_before_compact({
+    reason, branchEntries: [{ type: "message", message: assistant }, ...entries],
+  }, f.ctx);
+  assert.equal(guard("manual"), undefined);
+  assert.equal(guard("overflow"), undefined);
+  assert.deepEqual(guard("threshold"), { cancel: true });
+  assert.equal(guard("threshold", { type: "compaction" }), undefined);
+  assert.equal(guard("threshold", { message: { role: "assistant", content: [], usage: {} } }), undefined);
+  assert.match(await f.command("status"), /cache 75%.*\nL2 cuts 0 · L3 folds 1/);
+  f.hooks.session_compact({}, f.ctx);
+  assert.equal(guard("threshold"), undefined);
+});
+
+test("experimental correction preserves original and replaces only the tail pair", async t => {
+  const f = setup(t, { PRESET: "experimental" });
+  f.assistant("prior", summary("abc"));
+  f.user("current");
+  f.hooks.before_agent_start({}, f.ctx);
+  const before = structuredClone(f.entries[0]);
+  assert.match(f.notice(), /xprior/);
+  const { drafts } = await submit(f, [{ start_id: "xprior", text: "The count is 4.", correction: true }]);
+  assert.deepEqual(drafts.map(d => d.targetId), ["tool", "restool"]);
+  assert.equal(drafts[1].replacement, null);
+  f.apply(drafts);
+  assert.deepEqual(f.entries[0], before);
+  assert.match(textOf(f.entries.at(-2).messages[0].content), /Factual correction to xprior: The count is 4/);
+});
+
+test("disjoint summary merge preserves intervening checkpoint and links both originals", async t => {
+  const f = setup(t);
+  for (const id of ["a", "b", "c"]) f.assistant(id, summary(id, 6000));
+  f.user("current");
+  const middle = structuredClone(f.entries[1]);
+  assert.match(f.notice(), /xa[\s\S]+xb[\s\S]+xc/);
+  const { drafts, queued } = await submit(f, [
+    { start_id: "xa", text: null }, { start_id: "xc", text: "Merged state" },
+  ]);
+  assert.deepEqual(drafts.map(d => d.targetId), ["a", "c"]);
+  assert.equal(drafts[0].replacement, null);
+  f.apply(drafts);
+  assert.deepEqual(f.entries[1], middle);
+  const retained = textOf(f.entries[2].messages[0].content);
+  for (const target of queued) assert.ok(retained.includes(target + ":catalog"));
+  assert.equal([...shadowRecords("test", f.shadow)].length, 2);
+});
+
+test("override explicitly permits a larger experimental rewrite in place", async t => {
+  const f = setup(t, { PRESET: "experimental" });
+  f.assistant("prior", summary("abc"));
+  f.user("current");
+  f.hooks.before_agent_start({}, f.ctx);
+  assert.match(f.notice(), /xprior/);
+  const { drafts } = await submit(f, [{ start_id: "xprior", text: "new fact ".repeat(300), override: true }]);
+  assert.deepEqual(drafts.map(d => d.targetId), ["prior"]);
+  assert.match(textOf(drafts[0].replacement.content), /^new fact/);
+});
+
+test("latest rejects experimental flags before writing", async t => {
+  const f = setup(t);
+  history(f);
+  f.notice();
+  await assert.rejects(submit(f, [{ start_id: "ritem0", text: "wrong", override: true }]), /experimental/);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 0);
+});
+
+test("freeze survives restart, preserves projected cards and pauses all three layers", async t => {
+  const f = setup(t);
+  history(f);
+  const preview = f.hooks.tool_result(event("earlier"), f.ctx);
+  assert.ok(preview);
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  f.round("card-trigger");
+  const edits = f.boundary("card-trigger").entries;
+  assert.equal(edits.length, 1);
+  f.apply(edits);
+  f.assistant("prior", summary("a"));
+  f.round("eligible");
+  f.user("after");
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
+  const original = structuredClone(f.entries);
+  assert.ok(f.notice());
+  await f.command("preset paper-v1");
+  await f.command("freeze");
+  f.hooks.session_shutdown({}, f.ctx);
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.match(await f.command("status"), /paper-v1\] frozen/);
+  assert.equal(f.notice(), undefined);
+  assert.equal(f.hooks.tool_result(event("skip"), f.ctx), undefined);
+  assert.ok((await f.execute({ action: "read", target: "ingress:earlier" })).details.bytes);
+  await assert.rejects(f.execute(fold()), /frozen/);
+  assert.deepEqual(f.entries, original);
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  f.round("current1");
+  assert.equal(f.boundary("current1"), undefined);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 2);
+  await f.command("unfreeze");
+  assert.ok(f.hooks.tool_result(event("next"), f.ctx));
+  assert.ok(f.boundary("current1").entries.length);
+});
+
+test("private flags and reads stay scoped to the child even with a parent file", async t => {
+  const f = setup(t);
+  f.hooks.session_start({}, f.ctx);
+  assert.ok(f.hooks.tool_result(event("parent"), f.ctx));
+  await f.command("preset experimental");
+  await f.command("freeze");
+  const file = join(f.root, "prior.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", id: "test" }) + "\ninvalid");
+  const manager = f.ctx.sessionManager;
+  delete manager.getSessionId;
+  manager.getHeader = () => ({ type: "session", id: "child", parentSession: file });
+  f.hooks.session_start({ reason: "fork", previousSessionFile: file }, f.ctx);
+  assert.match(await f.command("status"), /hybrid\/latest\] · active/);
+  assert.ok((await f.execute({ action: "read", target: "ingress:parent" })).details.error);
+  assert.ok(f.hooks.tool_result(event("child"), f.ctx));
+  await f.command("preset paper-v1");
+  const folder = join(f.shadow, ".settings");
+  assert.equal(readdirSync(folder).length, 2);
+  for (const name of readdirSync(folder)) {
+    const path = join(folder, name);
+    if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(path))), ["preset", "frozen"]);
+  }
+  assert.equal([...shadowRecords("test", f.shadow)].length, 1);
+  assert.equal([...shadowRecords("child", f.shadow)].length, 1);
+  manager.getHeader = () => ({ id: "test" });
+  f.hooks.session_start({ reason: "resume", previousSessionFile: file }, f.ctx);
+  assert.match(await f.command("status"), /experimental\] frozen/);
+  assert.ok((await f.execute({ action: "read", target: "ingress:child" })).details.error);
+});
+
+test("standalone Penro wins through either tool or command, including late registration", async t => {
+  const f = setup(t);
+  history(f);
+  assert.ok(f.notice());
+  f.peers.tools.push({ name: "penro_context" });
+  for (let n = 0; n < 2; n++) {
+    assert.equal(f.notice(), undefined);
+    assert.equal(f.hooks.tool_result(event("skip"), f.ctx), undefined);
+    assert.equal(f.boundary("item0"), undefined);
+    await assert.rejects(f.execute(fold()), /Penro Loop/);
+    assert.match(await f.command("freeze"), /standby/);
+    f.peers.tools.length = 0;
+    f.peers.commands.push({ name: "penro", source: "extension" });
+  }
+  assert.equal([...shadowRecords("test", f.shadow)].length, 0);
+});
+
+test("group and archive find return a narrowing hint at twenty and paper-v1 errors above twenty", async t => {
+  const f = setup(t);
+  history(f, 21);
+  const found = await f.execute({ action: "find", queries: ["numbered"] });
+  assert.equal(found.details.matches.length, 20);
+  f.hooks.tool_result(event("forfind"), f.ctx);
+  const result = await f.execute({ action: "find", target: "ingress:forfind", query: "numbered" });
+  for (const { details } of [found, result]) {
+    assert.equal(details.truncated, true);
+    assert.match(details.hint, /Narrow/);
+  }
+  const explicit = await f.execute({ action: "find", target: "ingress:forfind", query: "numbered", limit: 25 });
+  assert.equal(explicit.details.hits.length, 25);
+  assert.equal(explicit.details.hint, undefined);
+  await f.command("preset paper-v1");
+  await assert.rejects(f.execute({ action: "find", queries: ["numbered"] }), /More than 20 matches/);
+});
+
+test("ordinary rewrites cannot skip over another authorized work group", async t => {
+  const f = setup(t);
+  history(f, 3);
+  assert.match(f.notice(), /ritem2/);
+  await assert.rejects(submit(f, [
+    { start_id: "ritem0", text: "first" }, { start_id: "ritem2", text: "work" },
+  ]), /work skips/);
+});
+
+test("threshold cancellation ignores an unprojected deletion and near-full length stops", async t => {
+  const f = setup(t);
+  history(f);
+  f.notice();
+  const { assistant } = await submit(f, [{ start_id: "ritem0", text: null }]);
+  const threshold = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [{ message: assistant }] }, f.ctx);
+  assert.equal(threshold(), undefined);
+  f.assistant("empty", []);
+  f.entries.at(-1).messages[0].stopReason = "length";
+  assert.deepEqual(threshold(), { cancel: true });
+  f.ctx.getContextUsage = () => ({ tokens: 9900, contextWindow: 10000 });
+  assert.equal(threshold(), undefined);
+});
+
+test("fork fallback checks previousSessionFile and refuses an ambiguous reused ID", async t => {
+  const f = setup(t, { RECALL: "1" });
+  assert.ok(f.hooks.tool_result(event("parent"), f.ctx));
+  const file = join(f.root, "parent.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", id: "test" }) + "\n");
+  f.hooks.session_start({ reason: "fork", previousSessionFile: file }, f.ctx);
+  assert.match(await f.command("status"), /ambiguous_fork/);
+  assert.equal(f.hooks.tool_result(event("blocked"), f.ctx), undefined);
+  assert.ok((await f.execute({ action: "read", target: "ingress:parent" })).details.error);
+  assert.ok((await f.execute({ toolCallId: "ingress:parent" }, "legacy", "live_compact_recall")).details.error);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 1);
 });

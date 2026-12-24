@@ -90,7 +90,7 @@ async function checkHost({ buildSessionProjection, projectContextEntry }) {
 
 const load = path => import(pathToFileURL(path).href);
 
-async function checkWire(scope, messages) {
+async function checkWire(version, scope, messages) {
   for (const api of ["anthropic-messages", "openai-completions", "openai-responses"]) {
     const { stream } = await load(join(scope, "pi-ai/dist/api", api + ".js"));
     const model = { id: api.startsWith("anthropic") ? "claude-sonnet-4-5" : "gpt-4o",
@@ -116,10 +116,12 @@ async function checkWire(scope, messages) {
         if (b.type === "tool_result") results.push(b.tool_use_id);
       }
     }
-    assert.equal(calls.length, 2, api);
+    assert.deepEqual(calls, ["between", "current", "foldcall"], api);
     assert.deepEqual(calls, results);
     assert.match(JSON.stringify(wire), /penro_directory/);
-    assert.doesNotMatch(JSON.stringify(wire), /old raw evidence|live_compact_notice/);
+    assert.match(JSON.stringify(wire), /retained evidence/);
+    assert.doesNotMatch(JSON.stringify(wire), /old raw evidence|discarded transcript|obsoleteCall|live_compact_notice/);
+    console.log("PASS wire", version, api, "calls", calls.length, "results", results.length, "null elided");
   }
 }
 
@@ -137,6 +139,10 @@ async function checkFold(version, host, core, scope, folder) {
   const tool = tools.get("live_compact_context");
   const validate = args => validateToolArguments(tool, { arguments: args, name: tool.name });
   assert.throws(() => validate({ action: "destroy" }));
+  for (const flag of ["correction", "override"]) {
+    const change = { start_id: "x1", text: "Revised fact", [flag]: true };
+    assert.deepEqual(validate({ action: "fold", changes: [change] }).changes, [change]);
+  }
   assert.throws(() => validate({ action: "fold", changes: [{ start_id: "r1" }] }));
   const message = (role, content, rest) => ({ role, content, timestamp: Date.now(), ...rest });
   const text = value => [{ type: "text", text: value }];
@@ -144,6 +150,10 @@ async function checkFold(version, host, core, scope, folder) {
   const assistant = content => message("assistant", content, { ...ctx.model, model: ctx.model.id, stopReason: "toolUse" });
   const result = (id, content, toolName = "bash") => message("toolResult", content, { toolCallId: id, toolName, isError: false });
   manager.appendMessage(message("user", "Complete earlier task"));
+  const deleted = manager.appendMessage(assistant([call("obsoleteCall")]));
+  const deletedResult = manager.appendMessage(result("obsoleteCall", text("discarded transcript\n".repeat(2000))));
+  manager.appendMessage(assistant([call("between")]));
+  manager.appendMessage(result("between", text("retained evidence\n".repeat(500))));
   const first = manager.appendMessage(assistant([call("old1"), call("old2")]));
   manager.appendMessage(result("old1", text("old raw evidence\n".repeat(4000))));
   manager.appendMessage(result("old2", text("more evidence")));
@@ -157,8 +167,12 @@ async function checkFold(version, host, core, scope, folder) {
   const outgoing = await runner.emitContext(original);
   assert.match(outgoing.at(-1).content, new RegExp("r" + first));
   assert.deepEqual(manager.buildSessionProjection().messages, original);
-  const args = validate({ action: "fold", changes: [{ start_id: "r" + first, text: "Completed prior task." }] });
+  const args = validate({ action: "fold", changes: [
+    { start_id: "r" + deleted, text: null }, { start_id: "r" + first, text: "Completed prior task." },
+  ] });
+  assert.equal(args.changes[0].text, null);
   const active = assistant([call("foldcall", tool.name, args)]);
+  active.usage = { input: 198000, output: 70, cacheRead: 0, cacheWrite: 0 };
   const messageEntryId = manager.appendMessage(active);
   const response = await tool.execute("foldcall", args, undefined, undefined, ctx);
   const receipt = result("foldcall", response.content, tool.name);
@@ -170,7 +184,8 @@ async function checkFold(version, host, core, scope, folder) {
     return { contextEntries: preview.buildSessionProjection().entries };
   });
   assert.ok(boundary.valid);
-  assert.equal(boundary.entries.length, 3);
+  assert.equal(boundary.entries.length, 5);
+  for (const id of [deleted, deletedResult]) assert.equal(boundary.entries.find(d => d.targetId === id)?.replacement, null);
   for (const d of boundary.entries) {
     const projected = host.projectContextEntry(manager.getEntry(d.targetId), d);
     assert.equal(projected.length, d.targetId === first ? 1 : 0);
@@ -180,12 +195,34 @@ async function checkFold(version, host, core, scope, folder) {
   const projected = reopened.buildSessionProjection();
   assert.deepEqual(projected.messages, manager.buildSessionProjection().messages);
   assert.deepEqual(projected.messages.filter(m => m.role === "assistant").flatMap(m =>
-    m.content.filter(b => b.type === "toolCall").map(b => b.id)), ["current", "foldcall"]);
-  assert.deepEqual(projected.messages.filter(m => m.role === "toolResult").map(m => m.toolCallId), ["current", "foldcall"]);
-  const read = await tool.execute("check", validate({ action: "read", target: response.details.queued[0] + "#L1-L6" }),
+    m.content.filter(b => b.type === "toolCall").map(b => b.id)), ["between", "current", "foldcall"]);
+  assert.deepEqual(projected.messages.filter(m => m.role === "toolResult").map(m => m.toolCallId), ["between", "current", "foldcall"]);
+  const read = await tool.execute("check", validate({ action: "read", target: response.details.queued[1] + "#L1-L10" }),
     undefined, undefined, { ...ctx, sessionManager: reopened });
   assert.match(read.content[0].text, /old raw evidence/);
-  await checkWire(scope, convertToLlm(projected.messages));
+  const removed = await tool.execute("check-null", validate({ action: "read", target: response.details.queued[0] + "#L1-L7" }),
+    undefined, undefined, { ...ctx, sessionManager: reopened });
+  assert.match(removed.content[0].text, /discarded transcript/);
+  await checkWire(version, scope, convertToLlm(projected.messages));
+  const beforeCompact = handlers.get("session_before_compact")[0];
+  const branchEntries = reopened.getBranch();
+  assert.deepEqual(beforeCompact({ reason: "threshold", branchEntries }, ctx), { cancel: true });
+  assert.equal(beforeCompact({ reason: "manual", branchEntries }, ctx), undefined);
+  const parent = reopened.getSessionFile();
+  const child = host.SessionManager.forkFrom(parent, folder, join(folder, version + "-fork"));
+  assert.equal(child.getHeader().parentSession, parent);
+  assert.notEqual(child.getSessionId(), reopened.getSessionId());
+  const childCtx = { ...ctx, sessionManager: child };
+  handlers.get("session_start")[0]({ reason: "fork", previousSessionFile: parent }, childCtx);
+  assert.match(JSON.stringify(child.buildSessionProjection().messages), /penro_directory/);
+  assert.ok((await tool.execute("child", { action: "read", target: response.details.queued[0] }, undefined, undefined, childCtx)).details.error);
+  const childOutput = handlers.get("tool_result")[0]({ type: "tool_result", toolName: "bash", toolCallId: "child-only",
+    input: {}, content: text("child output\n".repeat(20000)), isError: false }, childCtx);
+  assert.match(childOutput.content[0].text, /shadow:ingress:child-only/);
+  const lookup = { action: "read", target: "ingress:child-only#L1" };
+  assert.match((await tool.execute("read-child", lookup, undefined, undefined, childCtx)).content[0].text, /child output/);
+  handlers.get("session_start")[0]({ reason: "resume" }, ctx);
+  assert.ok((await tool.execute("parent", lookup, undefined, undefined, ctx)).details.error);
   handlers.get("session_shutdown")[0]();
 }
 
@@ -198,7 +235,8 @@ try {
   const { version: latest, versions } = JSON.parse(npm(["view", packageName, "version", "versions", "--json",
     "--fetch-retries=1", "--fetch-timeout=15000"]));
   const last1 = versions.filter(v => /^1\.\d+\.\d+$/.test(v)).at(-1);
-  for (const version of new Set(["1.5.2", "1.7.0", last1, latest])) {
+  console.log("Registry latest", latest, "last 1.x", last1);
+  for (const version of new Set(["1.5.2", "1.7.0", "1.11.0", last1, latest])) {
     console.log("Testing Pi", version);
     const module = hostModule(version);
     const core = dirname(module);
@@ -208,7 +246,7 @@ try {
     await checkHost(host);
     await checkFold(version, host, core, scope, logs);
     await checkSession(core, join(logs, version + "-sdk"));
-    console.log(`PASS Pi ${version} (L1, L2, L3, validation, runner, AgentSession, disk reopen, Anthropic + OpenAI Completions + Responses offline payloads)`);
+    console.log(`PASS Pi ${version} (L1, L2, L3, null elision, /live-compact, fork isolation, threshold, validation, runner, AgentSession, disk reopen, Anthropic + OpenAI Completions + Responses offline payloads)`);
   }
 } finally {
   rmSync(logs, { recursive: true, force: true });

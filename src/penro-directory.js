@@ -1,5 +1,6 @@
 // Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
 import { estimateTokens, isCard, safeSliceStart, textOf } from "./plan.mjs";
+import { readable } from "./penro-structure-view.js";
 import { validArchiveId } from "./penro-ids.js";
 
 export function checkpointId(message) {
@@ -9,7 +10,7 @@ export function checkpointId(message) {
 
 // Compute the same line map at write and read from the verified Pi messages.
 // Keep only direct edges to older directories, never flatten their descendants.
-export function directory(messages, target) {
+export function directory(messages, target, structured = true) {
   const links = new Set();
   const spans = [];
   const lines = [];
@@ -31,7 +32,7 @@ export function directory(messages, target) {
       if (textOf(message.content).includes(pointer)) links.add("- " + pointer);
       if (isCard(message.content)) links.add(`- [shadow:cut:${id}]`);
     }
-    const body = message.content.map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n");
+    const body = structured ? readable(message.content) : message.content.map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n");
     for (let line of [message.role + (id ? " " + id : ""), ...body.split("\n")]) {
       do {
         let part = safeSliceStart(line, 6000);

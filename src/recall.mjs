@@ -1,3 +1,4 @@
+import { sessionIdOf } from "./pi-session.js";
 import { directory } from "./penro-directory.js";
 import { archiveTarget } from "./penro-ids.js";
 import { Script, createContext } from "node:vm";
@@ -116,7 +117,7 @@ function foldIndex(sessionId, root) {
 
 function renderArchive(record, catalog) {
   if (record.archiveKind !== "fold") return record;
-  const pages = directory(JSON.parse(record.text), record.targetId);
+  const pages = directory(JSON.parse(record.text), record.targetId, record.transcriptVersion === 2);
   const text = catalog ? pages.catalog : pages.transcript;
   return { ...record, text, lines: text.split("\n").length };
 }
@@ -227,7 +228,7 @@ const kind = Symbol.for("TypeBox.Kind");
 const string = (description, maxLength) => ({ [kind]: "String", type: "string", minLength: 1, ...(maxLength ? { maxLength } : {}), description });
 const integer = (description) => ({ [kind]: "Integer", type: "integer", minimum: 1, description });
 
-export function createRecallTool(onRead) {
+export function createRecallTool(onRead, canRead = () => true) {
   return {
     name: "live_compact_recall",
     label: "Live Compact Recall",
@@ -246,7 +247,7 @@ export function createRecallTool(onRead) {
     },
     async execute(_callId, args, _signal, _onUpdate, ctx) {
       const manager = ctx.sessionManager;
-      const sessionId = !isPersisted(manager) ? undefined : manager?.getSessionId?.();
+      const sessionId = isPersisted(manager) && canRead(ctx) ? sessionIdOf(manager) : undefined;
       const { text, ...details } = recallShadow(args, sessionId);
       if (!details.error && details.toolCallId) onRead?.(details.toolCallId, ctx);
       const description = JSON.stringify(details);
