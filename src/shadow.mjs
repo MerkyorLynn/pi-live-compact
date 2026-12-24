@@ -25,6 +25,12 @@ class InvalidRecord extends Error {
   }
 }
 
+export function isPersisted(manager) {
+  if (typeof manager?.isPersisted === "function") return manager.isPersisted() !== false;
+  if (typeof manager?.getSessionFile === "function") return Boolean(manager.getSessionFile());
+  return true;
+}
+
 export function shadowRoot(env = process.env) {
   return env.PI_LIVE_COMPACT_SHADOW || join(homedir(), ".pi", "agent", "live-compact", "shadow");
 }
@@ -165,13 +171,15 @@ export function* shadowRecords(sessionId, root = shadowRoot()) {
   }
 }
 
-export function readShadowRecord({ dir, key, version }, sessionId, { maxBytes = RECALL_MAX_BYTES, toolCallId } = {}) {
+export function readShadowRecord({ dir, key, version }, sessionId, { maxBytes = RECALL_MAX_BYTES, toolCallId, cutId, metadataOnly = false } = {}) {
   const legacy = version === "v2";
   const file = join(dir, `${key}${legacy ? ".json" : ".meta.json"}`);
   const data = readRegularFile(file, legacy ? maxBytes : Math.min(META_MAX_BYTES, maxBytes));
   if (!data) return undefined;
   const meta = parseRecord(data, sessionId, key);
   if (toolCallId !== undefined && meta.toolCallId !== toolCallId) return undefined;
+  if (cutId !== undefined && (meta.archiveKind || (meta.targetId !== cutId && meta.toolCallId !== cutId))) return undefined;
+  if (metadataOnly) return meta;
   if (legacy && typeof meta.text !== "string") throw new InvalidRecord("invalid_record", meta.toolCallId);
   const path = join(dir, `${key}.txt`);
   const body = legacy ? Buffer.from(meta.text) : readRegularFile(path, maxBytes);
@@ -181,6 +189,16 @@ export function readShadowRecord({ dir, key, version }, sessionId, { maxBytes = 
   const lines = text.split("\n").length;
   if (!legacy && lines !== meta.lines) throw new InvalidRecord("lines_mismatch", meta.toolCallId);
   return { ...meta, text, lines, bytes: body.length, ...(legacy ? {} : { path }) };
+}
+
+// Direct, session-scoped lookup. A queued edit must still have a readable
+// original when the host is ready to commit it.
+export function verifyFold(target, checksum, sessionId, root) {
+  const dir = sessionDirectory(root, "v3", sessionKey(sessionId));
+  if (!dir) return false;
+  const ref = { dir, key: targetKey(sessionId, target), version: "v3" };
+  const record = readShadowRecord(ref, sessionId, { toolCallId: target });
+  return record?.archiveKind === "fold" && record.sha256 === checksum;
 }
 
 function writeExclusiveDirect(path, data) {
@@ -345,6 +363,10 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
       if (old && old.sha256 !== checksum) throw new InvalidRecord("changed_body");
     }
 
+    if (cut.archiveKind && (body.length > RECALL_MAX_BYTES ||
+        directoryBytes(dir, directoryInfo(dir), true, Date.now()) + body.length + 2048 > shadowMaxBytes())) {
+      return unavailable("full", "archive_limit");
+    }
     const path = join(dir, `${key}.txt`);
     const metaPath = join(dir, `${key}.meta.json`);
     if (!writeNewFile(path, body)) {
@@ -353,6 +375,7 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
     }
     const meta = {
       targetId,
+      ...(cut.archiveKind ? { archiveKind: cut.archiveKind } : {}),
       toolCallId: cut.toolCallId || "",
       toolName: cut.toolName || "",
       sha256: checksum,

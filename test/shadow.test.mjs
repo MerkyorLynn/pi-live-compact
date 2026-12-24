@@ -104,7 +104,8 @@ test("a writer killed after fsync and before rename publishes no partial body an
     rememberOriginal({ targetId: "same", toolCallId: "same", toolName: "bash", text: "complete body" }, "session", process.argv[1]);
   `;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, root], { timeout: 5000 });
-  assert.equal(child.signal, "SIGKILL");
+  if (process.platform === "win32") assert.notEqual(child.status, 0);
+  else assert.equal(child.signal, "SIGKILL");
   const dir = join(root, "v3", sha256("session").slice(0, 32));
   assert.ok(readdirSync(dir).some((name) => name.endsWith(".tmp")));
   assert.ok(readdirSync(dir).every((name) => !name.endsWith(".txt") && !name.endsWith(".meta.json")));
