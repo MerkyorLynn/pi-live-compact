@@ -1,5 +1,9 @@
 # Pi Live Compact
 
+<p align="center">
+  <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
+</p>
+
 **v0.3.0 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
 
 ## 选择模式
