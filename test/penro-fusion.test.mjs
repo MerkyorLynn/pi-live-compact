@@ -1,0 +1,415 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import piLiveCompact from "../src/extension.js";
+import { estimateTokens, textOf } from "../src/plan.mjs";
+import { appendOnlyReason, settings } from "../src/penro-route.js";
+import { directory } from "../src/penro-directory.js";
+import { PAUSED, PenroSessionController } from "../src/penro-session.js";
+import { readShadowRecord, shadowRecords } from "../src/shadow.mjs";
+
+const text = value => [{ type: "text", text: value }];
+const call = (id, name = "bash") => ({ type: "toolCall", id, name, arguments: {} });
+const toolName = "live_compact_context";
+const raw = "numbered line\n".repeat(6000);
+const event = (id, value = raw, extra = {}) => ({
+  type: "tool_result", toolCallId: id, toolName: "bash", input: {}, content: text(value), details: { ok: true }, isError: false, ...extra,
+});
+
+function setup(t, env = {}) {
+  const root = mkdtempSync(join(tmpdir(), "penro-test-"));
+  const shadow = join(root, "vault");
+  const log = join(root, "events");
+  const overrides = { SHADOW: shadow, LOG: log, ...env };
+  const initial = { ...process.env };
+  for (const k of Object.keys(initial)) if (k.startsWith("PI_LIVE_COMPACT_")) delete process.env[k];
+  for (const [k, v] of Object.entries(overrides)) process.env["PI_LIVE_COMPACT_" + k] = v;
+  const hooks = {}, tools = {}, entries = [];
+  piLiveCompact({ on(name, fn) { hooks[name] = fn; }, registerTool(tool) { tools[tool.name] = tool; } });
+  t.after(() => {
+    hooks.session_shutdown();
+    for (const k of Object.keys(process.env)) if (k.startsWith("PI_LIVE_COMPACT_")) delete process.env[k];
+    for (const [k, v] of Object.entries(initial)) if (k.startsWith("PI_LIVE_COMPACT_")) process.env[k] = v;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const ctx = {
+    model: { id: "glm-5.3-flash", api: "openai-completions" },
+    getContextUsage: () => ({ tokens: 198000, contextWindow: 200000 }),
+    sessionManager: { getSessionId: () => "test", buildSessionProjection: () => ({ entries }) },
+  };
+  const add = (id, message) => entries.push({ sourceEntry: { id }, messages: [message] });
+  const user = id => add(id, { role: "user", content: id });
+  const assistant = (id, content) => add(id, { role: "assistant", content });
+  const result = (id, content, name = "bash") => add("res" + id, { role: "toolResult", toolCallId: id, toolName: name, content });
+  const round = (id, content = text(raw)) => { assistant(id, [call(id)]); result(id, content); };
+  const boundary = (id, args = {}) => hooks.turn_end({
+    messageEntryId: id, message: entries.find(e => e.sourceEntry.id === id)?.messages[0],
+    toolResultEntryIds: ["res" + id], outcome: "completed", context: { contextEntries: entries }, entries: [], ...args,
+  }, ctx);
+  const notice = () => hooks.context({ messages: entries.flatMap(e => e.messages) }, ctx)?.messages.at(-1).content;
+  const execute = (args, id = "action", name = toolName) => tools[name].execute(id, args, undefined, undefined, ctx);
+  const apply = drafts => {
+    for (const edit of drafts) {
+      const entry = entries.find(e => e.sourceEntry.id === edit.targetId);
+      entry.messages = edit.replacement ? [{ ...entry.messages[0], content: edit.replacement.content }] : [];
+    }
+  };
+  return { hooks, tools, entries, user, assistant, result, round, boundary, notice, execute, apply, shadow, ctx, log };
+}
+
+test("Classic registers only original hooks and preserves the adaptive task boundary", t => {
+  const f = setup(t, { INGRESS_OFFLOAD: "0", STAGE_FOLD: "false" });
+  assert.equal(f.hooks.tool_result, undefined);
+  assert.equal(f.hooks.context, undefined);
+  assert.deepEqual(f.tools, {});
+  f.ctx.getContextUsage = () => ({ tokens: 80000, contextWindow: 200000 });
+  f.user("old");
+  f.round("one");
+  assert.equal(f.boundary("one"), undefined);
+  f.user("new");
+  f.round("two");
+  assert.deepEqual(f.boundary("two").entries.map(e => e.targetId), ["resone"]);
+});
+
+test("Pure Penro disables local edits including settle but keeps both dynamic layers", t => {
+  const f = setup(t, { LOCAL_CUT: "0", SETTLE_SWEEP: "1" });
+  f.user("old");
+  f.round("one");
+  f.user("new");
+  f.round("two");
+  assert.equal(f.boundary("two"), undefined);
+  assert.equal(f.hooks.agent_before_settle({ entries: [], context: { contextEntries: f.entries } }, f.ctx), undefined);
+  assert.match(f.notice(), /rone/);
+  assert.ok(f.hooks.tool_result(event("three"), f.ctx));
+});
+
+test("L1 preserves error, details, diagnostic, protected vault and exact line/query recall", async t => {
+  const f = setup(t, { RECALL: "1" });
+  const input = event("call|item", raw + "fatal error here\n" + raw + "tail", { isError: true });
+  const output = f.hooks.tool_result(input, f.ctx);
+  assert.equal(output.details, input.details);
+  assert.equal(output.isError, true);
+  assert.match(textOf(output.content), /fatal error here[\s\S]*tail[\s\S]*\[shadow:ingress:call\|item\]/);
+  const [ref] = [...shadowRecords("test", f.shadow)];
+  const record = readShadowRecord(ref, "test");
+  assert.equal(record.text, textOf(input.content));
+  if (process.platform !== "win32") {
+    assert.equal(statSync(ref.dir).mode & 0o777, 0o700);
+    assert.equal(statSync(record.path).mode & 0o777, 0o600);
+  }
+  const target = "ingress:call|item";
+  assert.equal((await f.execute({ action: "find", target, query: "fatal" })).details.hits[0].line, 6001);
+  assert.match(textOf((await f.execute({ action: "read", target: target + "#L6001-L6001" })).content), /fatal error here$/);
+  assert.match(textOf((await f.execute({ toolCallId: target, offset: 6001, limit: 1 }, "id", "live_compact_recall")).content), /fatal error here$/);
+  assert.equal(f.hooks.tool_result(input, f.ctx), undefined);
+  writeFileSync(record.path, "changed");
+  assert.ok((await f.execute({ action: "read", target })).details.error);
+});
+
+test("L1 excludes mutations, nested results, images, structured results, vault reads and peer ownership", t => {
+  const f = setup(t);
+  for (const name of ["write", "edit", "todo_write", toolName, "live_compact_recall", "subagent_run"]) {
+    assert.equal(f.hooks.tool_result(event(name, raw, { toolName: name }), f.ctx), undefined);
+  }
+  for (const extra of [{ parentToolCallId: "outer" }, { structuredContent: {} }, { content: [...text(raw), { type: "image" }] },
+    { input: { path: join(f.shadow, "file") } }, { input: { command: "cat " + f.shadow + "/file" } }]) {
+    assert.equal(f.hooks.tool_result(event("call", raw, extra), f.ctx), undefined);
+  }
+  process.env.PI_LIVE_COMPACT_OWNER = "billion";
+  assert.equal(f.hooks.tool_result(event("peer"), f.ctx), undefined);
+  assert.equal(f.notice(), undefined);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+});
+
+test("L1 read and error floors, structured preview, overrides and long fast path", t => {
+  const f = setup(t);
+  const send = (id, chars, extra) => f.hooks.tool_result(event(id, "z".repeat(chars), extra), f.ctx);
+  assert.equal(send("read", 48000, { toolName: "read" }), undefined);
+  assert.ok(send("read", 48004, { toolName: "read" }));
+  assert.equal(send("error", 32000, { isError: true }), undefined);
+  const json = f.hooks.tool_result(event("json", JSON.stringify({ evidence: raw })), f.ctx);
+  assert.match(textOf(json.content), /JSON object keys: evidence/);
+  assert.equal(settings({ PI_LIVE_COMPACT_INGRESS_MIN_TOKENS: "13500" }).ingressMinTokens, 13500);
+  assert.equal(settings({ PI_LIVE_COMPACT_INGRESS_MIN_TOKENS: "-3" }).ingressMinTokens, 0);
+  assert.equal(settings({ PI_LIVE_COMPACT_FOLD_CONSERVATISM: "1.65" }).foldConservatism, 1.65);
+});
+
+test("L1 configured floor and fast path, storage failure leaves original intact", t => {
+  const f = setup(t, { INGRESS_MIN_TOKENS: "100000" });
+  assert.equal(f.hooks.tool_result(event("small"), f.ctx), undefined);
+  assert.ok(f.hooks.tool_result(event("large", "x".repeat(200001)), f.ctx));
+  const file = join(f.shadow, "not-a-directory");
+  writeFileSync(file, "x");
+  process.env.PI_LIVE_COMPACT_SHADOW = file;
+  const original = event("unchanged", "x".repeat(210000));
+  assert.equal(f.hooks.tool_result(original, f.ctx), undefined);
+  assert.equal(original.content[0].text.length, 210000);
+});
+
+test("L2 retains ingress pointers and retires only confirmed net reductions before L3", async t => {
+  const f = setup(t, { CHUNK_MIN: "200" });
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  f.user("old");
+  const preview = f.hooks.tool_result(event("one", "x".repeat(100000)), f.ctx);
+  f.round("one", preview.content);
+  f.user("new");
+  f.round("two");
+  const cuts = f.boundary("two").entries;
+  assert.equal(cuts.length, 1);
+  const card = textOf(cuts[0].replacement.content);
+  assert.match(card, /\[shadow:ingress:one\]/);
+  const saved = estimateTokens(textOf(preview.content)) - estimateTokens(card);
+  assert.ok(saved >= 200);
+  assert.doesNotMatch(readFileSync(f.log, "utf8"), /local_prune/);
+  f.apply(cuts);
+  f.notice();
+  const observed = readFileSync(f.log, "utf8").trim().split("\n").map(JSON.parse).find(e => e.event === "local_prune");
+  assert.equal(observed.delta, -saved);
+  assert.equal(observed.done, saved);
+  assert.equal(f.boundary("two"), undefined);
+  assert.equal((await f.execute({ action: "read", target: "one" })).details.bytes, 100000);
+  assert.equal((await f.execute({ action: "read", target: "cut:resone" })).details.bytes, Buffer.byteLength(textOf(preview.content)));
+  assert.equal((await f.execute({ action: "read", target: "cut:one" })).details.bytes, Buffer.byteLength(textOf(preview.content)));
+});
+
+test("Responses and signed items block edits across model switches but allow L1 and recall", async t => {
+  const f = setup(t);
+  f.user("old");
+  f.round("one");
+  f.user("new");
+  for (let i = 2; i <= 5; i++) f.round(String(i));
+  for (const id of ["openai/gpt-6.2", "gpt-6.10", "gpt-7", "o3-mini", "o4"]) {
+    f.ctx.model = { id, api: "openai-responses" };
+    assert.equal(f.notice(), undefined);
+    assert.equal(f.boundary("5"), undefined);
+    await assert.rejects(f.execute({ action: "fold" }), /Append-only/);
+  }
+  assert.ok(f.hooks.tool_result(event("guarded"), f.ctx));
+  assert.ok((await f.execute({ action: "read", target: "ingress:guarded" })).details.bytes);
+  f.ctx.model = { id: "gpt-6.1", api: "openai-responses" };
+  for (const block of [{ type: "thinking", thinkingSignature: "signed" }, { type: "thinking", signature: "sig" },
+    { type: "reasoning", encrypted_content: "cipher" }, { type: "redacted_thinking" }]) {
+    f.entries[1].messages[0].content.push(block);
+    assert.equal(f.boundary("5"), undefined);
+    assert.equal(f.notice(), undefined);
+    f.entries[1].messages[0].content.pop();
+  }
+  assert.ok(f.boundary("5").entries.length);
+  assert.equal(appendOnlyReason("auto", { id: "o3", api: "openai-completions" }, []), undefined);
+  assert.equal(appendOnlyReason("on", {}, []), "forced");
+  assert.equal(appendOnlyReason("off", { id: "o4", api: "openai-responses" }, []), undefined);
+});
+
+function history(f, count = 1) {
+  f.user("old");
+  for (let i = 0; i < count; i++) f.round("item" + i);
+  f.user("current");
+}
+const fold = (id = "ritem0") => ({ action: "fold", changes: [{ start_id: id, text: "Completed prior work." }] });
+
+test("only shown entries are authorized and two rejections silence 40 urgent steps", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f, 10);
+  const notice = f.notice();
+  assert.ok(estimateTokens(notice) <= 800);
+  assert.equal(notice.match(/ritem\d+ \(/g).length, 8);
+  assert.doesNotMatch(notice, /ritem8/);
+  assert.match(notice, /Keep exact names/);
+  for (let i = 0; i < 2; i++) {
+    const id = "attempt" + i;
+    f.assistant(id, [call(id, toolName)]);
+    await assert.rejects(f.execute(fold("ritem8"), id), /Protected|No current/);
+    f.result(id, text("rejected"), toolName);
+    f.boundary(id);
+    if (!i) f.notice();
+  }
+  for (let i = 0; i < 40; i++) {
+    assert.equal(f.notice(), undefined);
+    f.round("more" + i, text("short"));
+    f.boundary("more" + i);
+  }
+  await assert.rejects(f.execute(fold()), { message: PAUSED });
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+});
+
+test("storage-full pauses immediately, carries cooldown across turns, native compaction resets", async t => {
+  const f = setup(t, { LOCAL_CUT: "0", SHADOW_MAX_MB: "1" });
+  f.user("old");
+  f.round("item0", text("x".repeat(1100000)));
+  f.user("current");
+  assert.match(f.notice(), /ritem0/);
+  f.assistant("tool", [call("tool", toolName)]);
+  await assert.rejects(f.execute(fold(), "tool"), /backup is full/);
+  await assert.rejects(f.execute(fold(), "tool"), { message: PAUSED });
+  f.hooks.before_agent_start({}, f.ctx);
+  await assert.rejects(f.execute(fold(), "tool"), { message: PAUSED });
+  f.hooks.session_compact({}, f.ctx);
+  await assert.rejects(f.execute(fold(), "tool"), /No current/);
+});
+
+test("consecutive cross-turn failures have a finite cooldown, reset by success", () => {
+  const c = new PenroSessionController(settings(), () => {}).configure({});
+  for (let n = 0; n < 3; n++) { c.onUserTurn(); c.reject("bad request"); }
+  c.onUserTurn();
+  for (let i = 0; i < 16; i++) { assert.ok(c.foldPaused()); c.observe({}); }
+  assert.equal(c.foldPaused(), false);
+  c.resetRejections();
+  assert.equal(c.consecutive, 0);
+});
+
+test("reject bundled and stale-user calls", async t => {
+  const f = setup(t);
+  history(f);
+  assert.ok(f.notice());
+  f.assistant("tool", [call("tool", toolName), call("other")]);
+  await assert.rejects(f.execute(fold(), "tool"), /alone/);
+  f.entries.pop();
+  f.hooks.before_agent_start({}, f.ctx);
+  f.user("changed");
+  f.assistant("next", [call("next", toolName)]);
+  await assert.rejects(f.execute(fold(), "next"), /No current/);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+});
+
+test("queued fold cannot overwrite an intervening edit or commit on a different turn", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  assert.ok(f.notice());
+  f.assistant("tool", [call("tool", toolName)]);
+  const response = await f.execute(fold(), "tool");
+  f.result("tool", response.content, toolName);
+  f.entries[2].messages[0].content = text("intervening change");
+  assert.equal(f.boundary("tool"), undefined);
+  assert.equal(f.boundary("tool"), undefined);
+});
+
+test("multi-entry replace preserves active pair and navigable catalog, old recall tool reads folds", async t => {
+  const f = setup(t, { RECALL: "1" });
+  history(f, 2);
+  assert.match(f.notice(), /ritem1/);
+  f.assistant("tool", [call("tool", toolName)]);
+  const args = { action: "replace", changes: [{ ...fold().changes[0], end_id: "ritem1" }] };
+  const response = await f.execute(args, "tool");
+  const [target] = response.details.queued;
+  f.result("tool", response.content, toolName);
+  const edits = f.boundary("tool").entries;
+  assert.deepEqual(edits.map(e => e.targetId), ["item0", "resitem0", "item1", "resitem1"]);
+  assert.ok(edits.slice(1).every(e => e.replacement === null));
+  f.apply(edits);
+  const body = textOf(f.entries[1].messages[0].content);
+  assert.match(body, /<penro_directory>/);
+  assert.ok(body.includes(target + ":catalog"));
+  const read = async target => textOf((await f.execute({ action: "read", target })).content);
+  assert.ok((await read("fold:index")).includes(target + ":catalog"));
+  assert.ok((await read(target + ":catalog")).includes(target + "#L1-L"));
+  assert.match(await read(target + "#L1-L5"), /numbered line/);
+  assert.match(textOf((await f.execute({ toolCallId: target + "#L1-L5" }, "old", "live_compact_recall")).content), /numbered line/);
+  assert.equal(f.entries.at(-1).messages[0].toolCallId, "tool");
+});
+
+test("commit checks the stored SHA again and pauses on archive loss", async t => {
+  const f = setup(t);
+  history(f);
+  assert.ok(f.notice());
+  f.assistant("tool", [call("tool", toolName)]);
+  const response = await f.execute(fold(), "tool");
+  const [ref] = [...shadowRecords("test", f.shadow)];
+  const record = readShadowRecord(ref, "test");
+  writeFileSync(record.path, "X" + record.text.slice(1));
+  f.result("tool", response.content, toolName);
+  assert.equal(f.boundary("tool"), undefined);
+  await assert.rejects(f.execute(fold()), { message: PAUSED });
+});
+
+test("directory follows only direct earlier stages and keeps tool pointers", () => {
+  const child = "fold:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const messages = [
+    { role: "assistant", content: text(`Prior\n[shadow:${child}]\n<penro_directory>\n[shadow:ingress:grandchild]\n</penro_directory>`) },
+    { role: "toolResult", toolCallId: "call", content: text("[shadow:ingress:call]") },
+  ];
+  const { catalog, text: inline } = directory(messages, "fold:parent");
+  assert.ok(catalog.includes(child + ":catalog"));
+  assert.match(catalog, /shadow:ingress:call/);
+  assert.doesNotMatch(catalog, /grandchild/);
+  assert.ok(estimateTokens(inline) <= 800);
+});
+
+test("one fold cannot cross two user tasks, even if both ends are shown", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  f.round("extra");
+  f.user("last");
+  const notice = f.notice();
+  assert.match(notice, /ritem0/);
+  assert.match(notice, /rextra/);
+  f.assistant("tool", [call("tool", toolName)]);
+  const change = { ...fold().changes[0], end_id: "rextra" };
+  await assert.rejects(f.execute({ action: "fold", changes: [change] }, "tool"), /Protected/);
+});
+
+test("incomplete call sets are never offered and cannot authorize a solo fold", async t => {
+  const f = setup(t);
+  f.user("old");
+  f.assistant("partial", [call("a"), call("b")]);
+  f.result("a", text(raw));
+  f.round("good");
+  f.user("current");
+  assert.doesNotMatch(f.notice() ?? "", /rpartial/);
+  f.assistant("tool", [call("tool", toolName)]);
+  await assert.rejects(f.execute(fold("rgood"), "tool"), /alone/);
+});
+
+test("L2 proportional rent retirement and repeated context callbacks do not count extra steps", () => {
+  const c = new PenroSessionController(settings(), () => {}).configure({ getContextUsage: () => ({ tokens: 30000, contextWindow: 200000 }) });
+  const items = [
+    { sourceId: "a", message: { role: "assistant", content: text("a".repeat(4000)) } },
+    { sourceId: "b", message: { role: "user", content: "next" } },
+  ];
+  c.notice(items);
+  const rent = c.policy.rentDone;
+  assert.ok(rent > 0);
+  c.notice(items);
+  assert.equal(c.policy.rentDone, rent);
+  c.onLocalPrune([{ targetId: "a", tokens: 2000, cardTokens: 1000 }], items);
+  assert.equal(c.policy.rentDone, rent / 2);
+  assert.equal(c.policy.est.prevLatest, 29000);
+  assert.equal(c.latest, 30000);
+});
+
+test("read-only in-memory host never creates an archive or issues a fold notice", async t => {
+  const f = setup(t);
+  f.ctx.sessionManager.getSessionFile = () => undefined;
+  history(f);
+  assert.equal(f.hooks.tool_result(event("hidden"), f.ctx), undefined);
+  assert.equal(f.notice(), undefined);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+  assert.ok((await f.execute({ action: "read", target: "fold:index" })).details.error);
+});
+
+test("a model switch invalidates a live grant even on an unguarded route", async t => {
+  const f = setup(t);
+  history(f);
+  assert.ok(f.notice());
+  f.ctx.model.id = "new-model";
+  f.assistant("tool", [call("tool", toolName)]);
+  await assert.rejects(f.execute(fold(), "tool"), /No current fold notice/);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+});
+
+test("small adjacent groups may fund one summary while both IDs remain visible", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  f.user("old");
+  f.assistant("tiny1", text("a".repeat(1200)));
+  f.assistant("tiny2", text("b".repeat(1200)));
+  f.user("new");
+  const notice = f.notice();
+  assert.match(notice, /rtiny1[\s\S]+rtiny2/);
+  f.assistant("tool", [call("tool", toolName)]);
+  const response = await f.execute({ action: "fold", changes: [
+    { start_id: "rtiny1", end_id: "rtiny2", text: "Done." },
+  ] }, "tool");
+  f.result("tool", response.content, toolName);
+  assert.equal(f.boundary("tool").entries.length, 2);
+});

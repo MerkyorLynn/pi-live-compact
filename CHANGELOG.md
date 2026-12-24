@@ -1,3 +1,10 @@
+## 0.2.0 - 2026-12-24
+
+- 默认启用 Live Compact × Penro Loop 三层融合。支持 Pure Penro Loop 和 Classic 模式，保留原有自适应护栏、Billion 让权及 v2/v3 召回。
+- 增加实测成本定价的入口归档、按投影确认的租金调整和阶段折叠。新增 `live_compact_context`，支持分层目录、检索和按行读取。
+- 加入 Responses 与签名推理只追加保护、双次拒绝熔断、存储失败暂停、跨请求冷却和单独调用校验。Pi 的原生窗口压缩保持可用。
+- 引入 Xiangjin Xie（向近）的 Penro Loop 策略，随包分发 Apache-2.0 许可和署名。新增真实 Pi 宿主及三种提供方的离线兼容测试。
+
 ## 0.1.8 - 2026-12-09
 
 - **自适应当前用户任务护栏（修复 `1M` 大窗口同任务误切与重读）**：新增 `PRESSURE_RATIO = 0.85`、`PRESSURE_HEADROOM = 24576` 与 `resolvePressureTokens()`，计算高压放开线 `min(floor(W × 0.85), max(startTokens, W − 24,576))`（`32K → 8k`、`64K → 39.4k`、`128K → 103.4k`、`200K → 170k`、`1M → 850k`）。上下文低于高压线时默认 `guardUserSpans = 1` 完整保护当前未完成用户任务；达到高压线后自动放开为 `0`（保留最近 3 轮）以应对单轮超长任务。支持 `PI_LIVE_COMPACT_PRESSURE`（绝对 token 数或百分比）覆盖；显式非空 `PI_LIVE_COMPACT_GUARD_USER_SPANS` 始终优先（同时修复空字符串 `Number("") === 0` 边界）。

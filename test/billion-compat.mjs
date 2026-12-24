@@ -1,6 +1,6 @@
 // Run each mode in a fresh process: Billion installs process-wide transport hooks.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -10,6 +10,31 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [mode, hostPath, billionPath, order = "live-first"] = process.argv.slice(2);
+if (!mode) {
+  const prefix = fileURLToPath(new URL("../.compat/billion/", import.meta.url));
+  const host = join(prefix, "node_modules/@earendil-works/pi-coding-agent");
+  const peer = join(prefix, "node_modules/billion-context");
+  if (!existsSync(join(peer, "package.json")) || !existsSync(join(host, "package.json"))) {
+    const npmArgs = ["install", "--prefix", prefix, "--ignore-scripts", "--no-save",
+      "--no-package-lock", "--no-audit", "--no-fund", "--registry", "https://registry.npmjs.org",
+      "@earendil-works/pi-coding-agent@1.7.0", "billion-context@0.1.217"];
+    const opts = { stdio: "inherit", timeout: 120000 };
+    const install = process.env.npm_execpath && existsSync(process.env.npm_execpath)
+      ? spawnSync(process.execPath, [process.env.npm_execpath, ...npmArgs], opts)
+      : process.platform === "win32"
+        ? spawnSync("npm.cmd", npmArgs, { ...opts, shell: true })
+        : spawnSync("npm", npmArgs, opts);
+    assert.equal(install.status, 0);
+  }
+  for (const scenario of ["local", "routed", "inline", "proxy"]) {
+    for (const sequence of ["inline", "proxy"].includes(scenario) ? ["live-first", "billion-first"] : ["live-first"]) {
+      const child = spawnSync(process.execPath, [process.argv[1], scenario, host, peer, sequence],
+        { stdio: "inherit", timeout: 90000 });
+      assert.equal(child.status, 0, scenario + " " + sequence);
+    }
+  }
+  process.exit(0);
+}
 assert.ok(["local", "inline", "proxy", "routed"].includes(mode));
 const root = mkdtempSync(join(tmpdir(), "pi-billion-compat-"));
 const config = join(root, "bili.json");

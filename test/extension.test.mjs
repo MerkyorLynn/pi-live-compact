@@ -218,7 +218,7 @@ test("settle sweep and recall are opt-in and settle returns only entries", () =>
   const api = { on(name, handler) { handlers[name] = handler; }, registerTool(tool) { tools.push(tool); } };
   piLiveCompact(api);
   assert.equal(handlers.agent_before_settle, undefined);
-  assert.equal(tools.length, 0);
+  assert.deepEqual(tools.map(t => t.name), ["live_compact_context"]);
   process.env.PI_LIVE_COMPACT_SETTLE_SWEEP = "1";
   process.env.PI_LIVE_COMPACT_RECALL = "1";
   try {
@@ -234,7 +234,7 @@ test("settle sweep and recall are opt-in and settle returns only entries", () =>
       ? { ...entry, messages: [{ ...entry.messages[0], content: replacements.get(entry.sourceEntry.id) }] }
       : entry);
     assert.equal(handlers.agent_before_settle({ context: { contextEntries: applied }, entries, outcome: "completed" }, ctx), undefined);
-    assert.equal(tools[0].name, "live_compact_recall");
+    assert.equal(tools.at(-1).name, "live_compact_recall");
   } finally {
     delete process.env.PI_LIVE_COMPACT_SETTLE_SWEEP;
     delete process.env.PI_LIVE_COMPACT_RECALL;

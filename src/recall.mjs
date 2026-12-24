@@ -1,6 +1,8 @@
+import { directory } from "./penro-directory.js";
+import { archiveTarget } from "./penro-ids.js";
 import { Script, createContext } from "node:vm";
 import { safeSliceStart, temporaryOutputPath } from "./plan.mjs";
-import { readShadowRecord, shadowRecords } from "./shadow.mjs";
+import { isPersisted, readShadowRecord, shadowRecords } from "./shadow.mjs";
 
 const MAX_TEXT = 20000;
 const MAX_MATCHES = 100;
@@ -55,7 +57,7 @@ function matcher(pattern) {
   return (text) => {
     context.text = text;
     context.result = null;
-    regexMatchLines.runInContext(context, { timeout: 25 });
+    regexMatchLines.runInContext(context, { timeout: 250 });
     const outcome = context.result;
     if (!outcome) return null;
     const matchLines = Array.from(outcome.found, ({ line, raw }) => ({ line, preview: safeSliceStart(raw, MAX_PREVIEW_CHARS) }));
@@ -97,22 +99,91 @@ function excerpt(record, offset, limit, charOffset = 1) {
   };
 }
 
+function foldIndex(sessionId, root) {
+  const rows = [];
+  for (const ref of shadowRecords(sessionId, root)) {
+    if (ref.version !== "v3") continue;
+    try {
+      const meta = readShadowRecord(ref, sessionId, { metadataOnly: true });
+      if (meta?.archiveKind === "fold" && /^fold:[a-f0-9-]+$/.test(meta.targetId)) {
+        rows.push(`${meta.ts} ${meta.targetId}:catalog (${meta.bytes} bytes)`);
+      }
+    } catch { /* A damaged record cannot hide other entries. */ }
+  }
+  const text = rows.sort().reverse().join("\n");
+  return { toolCallId: "fold:index", text, lines: rows.length, bytes: Buffer.byteLength(text) };
+}
+
+function renderArchive(record, catalog) {
+  if (record.archiveKind !== "fold") return record;
+  const pages = directory(JSON.parse(record.text), record.targetId);
+  const text = catalog ? pages.catalog : pages.transcript;
+  return { ...record, text, lines: text.split("\n").length };
+}
+
+function readTarget(args, sessionId, root) {
+  const { toolCallId, query, offset, limit, charOffset } = args;
+  const parsed = archiveTarget(toolCallId) ?? { key: toolCallId };
+  if (!parsed || parsed.resultSeq !== undefined) return { error: "Invalid archive target" };
+  const { key, first, last } = parsed;
+  const start = first ? Number(first) : positiveInteger(offset, 1);
+  const end = last ? Number(last) : first ? start : undefined;
+  if (!Number.isSafeInteger(start) || start < 1 || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
+    return { error: "Invalid line range" };
+  }
+  const catalog = key.startsWith("fold:") && key.endsWith(":catalog");
+  const base = catalog ? key.slice(0, -8) : key;
+  const candidates = base.startsWith("cut:") ? [base.slice(4)] :
+    /^(ingress|fold):/.test(base) ? [base] : ["ingress:" + base, base];
+  let record = key === "fold:index" ? foldIndex(sessionId, root) : undefined;
+  let skipped = 0;
+  for (const id of candidates) {
+    if (record) break;
+    for (const ref of shadowRecords(sessionId, root)) {
+      try {
+        const found = readShadowRecord(ref, sessionId,
+          base.startsWith("cut:") ? { cutId: id } : { toolCallId: id });
+        if (found) {
+          record = renderArchive(found, catalog);
+          break;
+        }
+      } catch (error) {
+        if (error.toolCallId === id) return { error: `备份校验失败（${error.message}）。` };
+        skipped++;
+      }
+    }
+  }
+  if (!record) return { error: "当前会话中没有该工具调用的可读备份。", skipped };
+  if (query !== undefined) {
+    if (typeof query !== "string" || !query || query.length > 512) return { error: "Invalid query" };
+    const hits = [];
+    const lines = record.text.split("\n");
+    for (let i = start - 1; i < Math.min(end ?? lines.length, lines.length); i++) {
+      const at = lines[i].indexOf(query);
+      if (at < 0) continue;
+      hits.push({ line: i + 1, text: lines[i].slice(Math.max(0, at - 60), at + 160) });
+      if (hits.length >= Math.min(positiveInteger(limit, 20), MAX_MATCHES)) break;
+    }
+    return { ...recordInfo(record), hits };
+  }
+  return excerpt(record, start, end ? end - start + 1 : limit, charOffset);
+}
+
 export function recallShadow(args, sessionId, root, options = {}) {
   if (!sessionId) return { error: "无可召回的持久化会话。" };
-  const { toolCallId, pattern, offset, limit, charOffset } = args ?? {};
+  const { toolCallId, pattern, limit, charOffset } = args ?? {};
   if (toolCallId !== undefined && (typeof toolCallId !== "string" || !toolCallId || pattern !== undefined)) {
     return { error: "请只指定 toolCallId 或 pattern 中的一项。" };
   }
 
-  if (charOffset !== undefined && toolCallId === undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
+  if (toolCallId !== undefined) return readTarget(args, sessionId, root);
+  if (charOffset !== undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
   let matches;
-  if (toolCallId === undefined) {
-    if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
-    try {
-      matches = matcher(pattern);
-    } catch {
-      return { error: "无效的正则表达式。" };
-    }
+  if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
+  try {
+    matches = matcher(pattern);
+  } catch {
+    return { error: "无效的正则表达式。" };
   }
   const hits = [];
   const seen = new Set();
@@ -123,22 +194,19 @@ export function recallShadow(args, sessionId, root, options = {}) {
   let scanTruncated = false;
   for (const ref of shadowRecords(sessionId, root)) {
     if (seen.has(ref.key)) continue;
-    if (toolCallId === undefined && scannedBytes >= maxScanBytes) {
+    if (scannedBytes >= maxScanBytes) {
       scanTruncated = true;
       break;
     }
     let record;
     try {
-      record = readShadowRecord(ref, sessionId, { toolCallId });
+      record = readShadowRecord(ref, sessionId);
+      if (record) record = renderArchive(record);
     } catch (error) {
-      if (toolCallId !== undefined && error.toolCallId === toolCallId) {
-        return { error: `备份校验失败（${error.message}）。` };
-      }
       skipped++;
       continue;
     }
     if (!record) continue;
-    if (toolCallId !== undefined) return excerpt(record, offset, limit, charOffset);
     seen.add(ref.key);
     scannedBytes += record.bytes;
     let found;
@@ -151,9 +219,7 @@ export function recallShadow(args, sessionId, root, options = {}) {
     hits.push({ ...recordInfo(record), ...found });
     if (hits.length >= maxMatches) break;
   }
-  return toolCallId !== undefined
-    ? { error: "当前会话中没有该工具调用的可读备份。", skipped }
-    : { hits, skipped, ...(scanTruncated ? { scanTruncated: true, scannedBytes } : {}) };
+  return { hits, skipped, ...(scanTruncated ? { scanTruncated: true, scannedBytes } : {}) };
 }
 
 // Pi's tool validator reads TypeBox's schema kind from the host's global symbol registry.
@@ -161,7 +227,7 @@ const kind = Symbol.for("TypeBox.Kind");
 const string = (description, maxLength) => ({ [kind]: "String", type: "string", minLength: 1, ...(maxLength ? { maxLength } : {}), description });
 const integer = (description) => ({ [kind]: "Integer", type: "integer", minimum: 1, description });
 
-export function createRecallTool() {
+export function createRecallTool(onRead) {
   return {
     name: "live_compact_recall",
     label: "Live Compact Recall",
@@ -171,7 +237,7 @@ export function createRecallTool() {
       type: "object",
       additionalProperties: false,
       properties: {
-        toolCallId: string("Exact tool call ID. Use instead of pattern."),
+        toolCallId: string("Tool call ID, cut:id, ingress:id, fold:index, fold:id or fold:id:catalog. Optional #L1-L20."),
         pattern: string("Case-sensitive text or /regex/flags. Use instead of toolCallId.", 200),
         charOffset: integer("Continuation position in the same line range. Pass nextCharOffset with the same offset and limit."),
         offset: integer("First line to retrieve, starting at 1."),
@@ -180,8 +246,9 @@ export function createRecallTool() {
     },
     async execute(_callId, args, _signal, _onUpdate, ctx) {
       const manager = ctx.sessionManager;
-      const sessionId = manager?.isPersisted?.() === false ? undefined : manager?.getSessionId?.();
+      const sessionId = !isPersisted(manager) ? undefined : manager?.getSessionId?.();
       const { text, ...details } = recallShadow(args, sessionId);
+      if (!details.error && details.toolCallId) onRead?.(details.toolCallId, ctx);
       const description = JSON.stringify(details);
       return { content: [{ type: "text", text: text === undefined ? description : `${description}\n\n${text}` }], details };
     },

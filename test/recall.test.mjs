@@ -30,11 +30,21 @@ test("pattern search and exact recall cannot cross sessions", () => {
   save(dir, "one", "b", "needle 23");
   save(dir, "two", "c", "needle 42");
   assert.deepEqual(recallShadow({ pattern: "needle", limit: 1 }, "one", dir).hits.length, 1);
-  assert.deepEqual(recallShadow({ pattern: "/needle \\d+/i" }, "two", dir).hits.map((hit) => hit.toolCallId), ["c"]);
+  const rxRes = recallShadow({ pattern: "/needle \\d+/i" }, "two", dir);
+  assert.equal(rxRes.error, undefined);
+  assert.deepEqual(rxRes.hits.map((hit) => hit.toolCallId), ["c"]);
   assert.match(recallShadow({ toolCallId: "c" }, "one", dir).error, /没有/);
   assert.match(recallShadow({ toolCallId: "a" }, "two", dir).error, /没有/);
   assert.match(recallShadow({ toolCallId: "a" }, undefined, dir).error, /无可召回/);
   assert.match(recallShadow({ pattern: "/[/" }, "two", dir).error, /无效/);
+});
+
+test("pattern search times out on catastrophic regex backtracking", () => {
+  const dir = root();
+  save(dir, "one", "slow", "a".repeat(40) + "!");
+  const result = recallShadow({ pattern: "/(a+)+$/" }, "one", dir);
+  assert.equal(result.error, "正则匹配超时。");
+  assert.deepEqual(result.hits, []);
 });
 
 test("recall validates content and skips corrupt records, symlinks and absent directories", () => {

@@ -1,7 +1,11 @@
+import { appendOnlyReason, settings } from "./penro-route.js";
+import { PenroSessionController } from "./penro-session.js";
+import { offload } from "./penro-ingress.js";
+import { contextTool } from "./context-tool.mjs";
 import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { billionOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
-import { hasShadowSession, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
+import { hasShadowSession, isPersisted, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
 function itemsFromProjection(entries) {
@@ -86,7 +90,7 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
     totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens, guardUserSpans,
     bigGate: Infinity, compacted, excluded,
   });
-  const persisted = ctx.sessionManager?.isPersisted?.() !== false;
+  const persisted = isPersisted(ctx.sessionManager);
   if (!state.releaseShadow && candidates.length) {
     log({ event: "shadow", result: "unavailable", reason: persisted ? "session_not_pinned" : "session_not_persisted" });
   }
@@ -108,9 +112,16 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
 }
 
 export default function piLiveCompact(pi) {
+  const config = settings();
+  const hybrid = config.ingressOffload || config.stageFold;
   let state = sessionState();
   const recallEnabled = process.env.PI_LIVE_COMPACT_RECALL === "1";
   const log = (event) => logEvent({ turnIndex: state.turnIndex, ...event });
+
+  function controller(ctx) {
+    state.penro ??= new PenroSessionController(config, log);
+    return state.penro.configure(ctx);
+  }
 
   function switchSession(sessionId) {
     state.releaseShadow?.();
@@ -119,12 +130,12 @@ export default function piLiveCompact(pi) {
 
   function pinCurrentSession(ctx) {
     const path = shadowRoot();
-    if (state.shadowPath !== path || ctx?.sessionManager?.isPersisted?.() === false) {
+    if (state.shadowPath !== path || !isPersisted(ctx?.sessionManager)) {
       state.releaseShadow?.();
       state.releaseShadow = undefined;
       state.shadowPath = path;
     }
-    if (ctx?.sessionManager?.isPersisted?.() !== false) {
+    if (isPersisted(ctx?.sessionManager)) {
       state.releaseShadow ??= pinShadowSession(state.sessionId, path);
     }
   }
@@ -134,6 +145,7 @@ export default function piLiveCompact(pi) {
     if (state.owner !== owner) {
       log({ event: "ownership", owner: owner ? "billion" : "live_compact", reason: owner ?? "peer_absent" });
       if (owner) {
+        state.penro?.invalidate();
         state.pending = [];
         state.awaitLocalTurn = true;
       }
@@ -148,6 +160,7 @@ export default function piLiveCompact(pi) {
   });
   pi.on("session_shutdown", () => switchSession());
   pi.on("session_compact", (event) => {
+    state.penro?.onNativeCompacted();
     state.skipAfterCompact = true;
     log({ event: "compact", reason: event?.reason || "unknown", willRetry: event?.willRetry === true });
   });
@@ -155,6 +168,65 @@ export default function piLiveCompact(pi) {
     log({ event: "compact_failed", reason: event?.reason || "unknown", aborted: event?.aborted === true,
       willRetry: event?.willRetry === true, error: safeSliceStart(String(event?.errorMessage || ""), 500) });
   });
+
+  function syncSession(ctx) {
+    const id = ctx.sessionManager?.getSessionId?.();
+    if (state.sessionId !== id) switchSession(id);
+  }
+
+  function protectedReason(ctx, items) {
+    return appendOnlyReason(config.appendOnlyGuard, ctx.model, items.map(item => item.message));
+  }
+
+  function access(ctx, action) {
+    syncSession(ctx);
+    const peer = peerOwnsBoundary(ctx);
+    const items = action === "read" ? [] : itemsFromProjection(ctx.sessionManager.buildSessionProjection().entries);
+    const penro = controller(ctx);
+    const blocked = peer ? "Billion Context owns this session" :
+      protectedReason(ctx, items) ? "Append-only reasoning guard" : undefined;
+    if (blocked) penro.invalidate();
+    if (!blocked && ["fold", "replace"].includes(action)) pinCurrentSession(ctx);
+    return { state, controller: penro, items, blocked, persisted: isPersisted(ctx.sessionManager) };
+  }
+
+  if (hybrid) {
+    pi.on("before_agent_start", (_event, ctx) => {
+      syncSession(ctx);
+      if (!peerOwnsBoundary(ctx)) controller(ctx).onUserTurn();
+    });
+    if (config.ingressOffload) pi.on("tool_result", (event, ctx) => {
+      try {
+        syncSession(ctx);
+        if (peerOwnsBoundary(ctx)) return;
+        pinCurrentSession(ctx);
+        return offload(event, ctx, state, controller(ctx), config);
+      } catch (error) {
+        log({ event: "ingress_failed", error: error.code || error.name });
+      }
+    });
+    if (config.stageFold) pi.on("context", (event, ctx) => {
+      try {
+        syncSession(ctx);
+        if (peerOwnsBoundary(ctx)) return;
+        pinCurrentSession(ctx);
+        const penro = controller(ctx);
+        const items = itemsFromProjection(ctx.sessionManager.buildSessionProjection().entries);
+        penro.reconcile(items);
+        if (!state.releaseShadow || protectedReason(ctx, items) ||
+            appendOnlyReason(config.appendOnlyGuard, ctx.model, event.messages)) {
+          penro.invalidate();
+          return;
+        }
+        const notice = penro.notice(items);
+        if (notice) return { messages: [...event.messages, { role: "user", content: notice, timestamp: Date.now() }] };
+      } catch (error) {
+        state.penro?.invalidate();
+        log({ event: "notice_failed", error: error.code || error.name });
+      }
+    });
+    pi.registerTool(contextTool(access));
+  }
 
   function boundary(event, ctx, kind) {
     try {
@@ -214,6 +286,7 @@ export default function piLiveCompact(pi) {
 
       if (isTurn) {
         if (turnSkipReason) {
+          state.penro?.invalidate();
           log({ event: "turn", result: "skip", reason: turnSkipReason });
           return;
         }
@@ -221,6 +294,17 @@ export default function piLiveCompact(pi) {
         return;
       }
 
+      const penro = hybrid ? controller(ctx) : undefined;
+      penro?.reconcile(items);
+      if (isTurn) penro?.observe(event.message);
+      const guard = protectedReason(ctx, items);
+      if (guard) {
+        penro?.invalidate();
+        log({ event: "append_only", reason: guard });
+        return;
+      }
+      if (isTurn && penro?.intent) return penro.commit(event, items, state);
+      if (!config.localCut) return;
       const started = performance.now();
       const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
       const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
@@ -238,6 +322,11 @@ export default function piLiveCompact(pi) {
           originalTokens: cut.tokens, cardTokens: cut.cardTokens, backup: cut.backup.status, tailTokens: tails.get(cut.index),
         });
       }
+      if (penro) {
+        penro.invalidate();
+        penro.proposed = { cuts: accepted.map(({ targetId, cardText, tokens, cardTokens }) =>
+          ({ targetId, cardText, tokens, cardTokens })) };
+      }
       state.pending = accepted.map((cut) => cut.targetId);
       return {
         entries: [...event.entries, ...accepted.map((cut) => ({
@@ -253,5 +342,7 @@ export default function piLiveCompact(pi) {
   if (process.env.PI_LIVE_COMPACT_SETTLE_SWEEP === "1") {
     pi.on("agent_before_settle", (event, ctx) => boundary(event, ctx, "settle"));
   }
-  if (recallEnabled) pi.registerTool(createRecallTool());
+  if (recallEnabled) pi.registerTool(createRecallTool((target, ctx) => {
+    if (state.sessionId === ctx.sessionManager.getSessionId()) state.penro?.reread(target);
+  }));
 }

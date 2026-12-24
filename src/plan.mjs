@@ -207,6 +207,8 @@ export function cardText({
       : `原文备份：${JSON.stringify(backupPath)}。可用内置 read 的 offset/limit 按行读取。`
     : "原文未备份、不可取回。重新运行同一工具前先确认其副作用。";
   if (name === "read") recovery += "如需重读当前文件，文件此后可能已被修改。";
+  const ingress = `[shadow:ingress:${id}]`;
+  if (body.includes(ingress)) recovery += "\n" + ingress;
   const fullPath = temporaryOutputPath(fullOutputPath);
   if (fullPath) recovery += `\n工具另存的完整输出路径：${JSON.stringify(fullPath)}。`;
   const pointerNote = pointer ? "只留指针" : "已收起";
