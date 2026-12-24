@@ -1,6 +1,6 @@
 {
   "name": "pi-live-compact",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Live Compact × Penro Loop for Pi. Archive large results, trim finished tasks and fold completed stages.",
   "license": "MIT",
   "type": "module",

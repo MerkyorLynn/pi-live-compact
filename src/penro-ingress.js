@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for Pi Live Compact from DSH Live Compact.
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
@@ -128,7 +128,7 @@ export function offload(event, ctx, state, controller, settings) {
     fullOutputPath: details?.fullOutputPath,
   }, state.sessionId, state.shadowPath);
   if (backup.status !== "stored") return;
-  controller.pending.set(target, controller.steps);
+  controller.recordOffload(target, total - cost, backup.path);
   controller.log({ event: "ingress", target, savedTokens: total - cost });
   return { content: [{ type: "text", text: preview.toWellFormed() }], details, isError };
 }

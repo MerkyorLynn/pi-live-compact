@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 /**
  * Bounded Cold-Start & Online-Adaptive Estimators for Penro Loop paper-v1

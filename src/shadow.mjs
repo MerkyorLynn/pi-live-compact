@@ -376,6 +376,7 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
     const meta = {
       targetId,
       ...(cut.archiveKind ? { archiveKind: cut.archiveKind } : {}),
+      ...(cut.archiveKind === "fold" ? { transcriptVersion: 2 } : {}),
       toolCallId: cut.toolCallId || "",
       toolName: cut.toolName || "",
       sha256: checksum,
@@ -392,4 +393,39 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
     if (error instanceof InvalidRecord) return unavailable("mismatch", error.message);
     return unavailable("unavailable", error.code || "storage_error");
   }
+}
+
+// Preferences are private per-session metadata. Keep them out of the projection,
+// archive index and eviction pool. Reading defaults never creates storage.
+export function loadPreferences(id, root) {
+  if (!id) return;
+  try {
+    const dir = join(root, ".settings");
+    if (!directoryInfo(root) || !directoryInfo(dir)) return;
+    makePrivateDirectory(root);
+    makePrivateDirectory(dir);
+    const bytes = readRegularFile(join(dir, sessionKey(id) + ".json"), 1024);
+    if (!bytes) return;
+    const { preset, frozen } = JSON.parse(bytes.toString("utf8"));
+    if (["latest", "experimental", "paper-v1"].includes(preset) && typeof frozen === "boolean") return { preset, frozen };
+  } catch { /* Untrusted or incomplete metadata cannot set options. */ }
+}
+
+export function savePreferences(id, root, { preset, frozen }) {
+  if (!id) return false;
+  const dir = join(root, ".settings");
+  const target = join(dir, sessionKey(id) + ".json");
+  const staging = target + "." + randomUUID();
+  try {
+    makePrivateDirectory(root);
+    makePrivateDirectory(dir);
+    writeFileSync(staging, JSON.stringify({ preset, frozen }), { mode: 0o600, flag: "wx" });
+    try { renameSync(staging, target); }
+    finally { rmSync(staging, { force: true }); }
+    return true;
+  } catch { return false; }
+}
+
+export function vaultDirectory(id, root = shadowRoot()) {
+  return join(resolve(root), "v3", sessionKey(id));
 }

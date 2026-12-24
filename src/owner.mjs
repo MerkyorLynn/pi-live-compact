@@ -8,6 +8,13 @@ function hasBillionCommands(pi) {
   }) ?? false;
 }
 
+export function peerOwner(pi, model, env = process.env) {
+  if (pi.getAllTools?.()?.some(tool => tool.name === "penro_context") ||
+      pi.getActiveTools?.()?.includes("penro_context") ||
+      pi.getCommands?.()?.some(command => command.name === "penro" && command.source === "extension")) return "penro-loop";
+  return billionOwner(pi, model, env);
+}
+
 export function billionOwner(pi, model, env = process.env) {
   if (env.PI_LIVE_COMPACT_OWNER === "billion") return "explicit";
   if (model?.baseUrl) {

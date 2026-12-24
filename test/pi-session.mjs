@@ -59,7 +59,29 @@ export async function checkSession(core, root) {
       settingsManager, resourceLoader: loader, sessionManager: manager });
     assert.deepEqual(opened.extensionsResult.errors, []);
     session = opened.session;
-    await session.bindExtensions({});
+    const status = new Map(), widgets = new Map(), notifications = [];
+    await session.bindExtensions({ uiContext: {
+      setStatus: (key, value) => status.set(key, value),
+      setWidget: (key, value) => widgets.set(key, value),
+      notify: text => notifications.push(text),
+    } });
+    const command = args => session.prompt("/live-compact " + args);
+    await command("status");
+    assert.match(notifications.at(-1), /Live Compact/);
+    await command("panel on");
+    assert.equal(widgets.get("live-compact").length, 3);
+    await command("preset paper-v1");
+    assert.match(status.get("live-compact"), /paper-v1/);
+    await command("freeze");
+    assert.match(status.get("live-compact"), /frozen/);
+    await command("unfreeze");
+    assert.doesNotMatch(status.get("live-compact"), /frozen/);
+    await command("preset experimental");
+    assert.match(status.get("live-compact"), /experimental/);
+    await command("preset latest");
+    await command("widget off");
+    assert.equal(widgets.get("live-compact"), undefined);
+    assert.equal(requests.length, 0);
     await session.prompt("Complete a first step.");
     await session.prompt("Start next task.");
     const entries = manager.getEntries();

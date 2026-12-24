@@ -1,3 +1,11 @@
+## 0.3.0 - 2026-12-24
+
+- 对齐 Xiangjin Xie（向近）的 Penro Loop v1.2.0。支持 latest（含 vnext）、paper-v1 和 experimental，新增活动工作迟滞配置与 DeepSeek Flash 识别。实验预设支持事实更正、原位改写、归档重访衰减和按压缩间隔计算的保留成本。
+- 支持将 text 设为 null，先归档整组原文，再成对隐藏调用及结果。可在一次请求中合并不相邻的摘要。
+- 新增 /live-compact、实时页脚、三行面板和会话冻结。遇到独立 Penro Loop 自动让权。分叉会话独立保存偏好与归档。
+- 读取 Pi 的全局和模型级压缩预留量。对已确认折叠后的过时用量和极短的 length 结束检查投影余量，仅在满足条件时取消本次阈值压缩。
+- 改进 Windows 和 POSIX 路径重读检测，排除失败调用与非读取命令。检索满 20 条时提示缩小范围，新折叠目录支持可读 JSON 与长行分段。
+
 ## 0.2.0 - 2026-12-24
 
 - 默认启用 Live Compact × Penro Loop 三层融合。支持 Pure Penro Loop 和 Classic 模式，保留原有自适应护栏、Billion 让权及 v2/v3 召回。

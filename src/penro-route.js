@@ -1,10 +1,16 @@
+import { DEFAULT_ACTIVE_WORK_HYSTERESIS, resolvePreset } from "./penro-presets.js";
+
 // Adapted from DSH Live Compact for Pi's projected AssistantMessage blocks.
 export function settings(env = process.env) {
   const enabled = key => !/^(0|false|off)$/i.test(env["PI_LIVE_COMPACT_" + key]?.trim());
   const level = env.PI_LIVE_COMPACT_FOLD_CONSERVATISM?.trim().toLowerCase();
   const mode = env.PI_LIVE_COMPACT_APPEND_ONLY_GUARD?.trim().toLowerCase();
   const floor = Number(env.PI_LIVE_COMPACT_INGRESS_MIN_TOKENS);
+  const hysteresis = Number(env.PI_LIVE_COMPACT_HYSTERESIS);
+  const preset = resolvePreset(env.PI_LIVE_COMPACT_PRESET?.trim() || env.PENRO_PRESET?.trim() || "latest");
   return {
+    preset,
+    activeWorkHysteresis: Number.isFinite(hysteresis) && hysteresis > 0 ? hysteresis : DEFAULT_ACTIVE_WORK_HYSTERESIS,
     localCut: enabled("LOCAL_CUT"),
     ingressOffload: enabled("INGRESS_OFFLOAD"),
     ingressMinTokens: Number.isSafeInteger(floor) && floor > 0 ? floor : 0,

@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 /**
  * Penro Loop paper-v1 Unified Expected-Value Context Policy Core (Low-Coupling 3-Layer Module)
@@ -12,7 +12,7 @@
 import { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
 export { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
 
-import { DEFAULT_ACTIVE_WORK_HYSTERESIS, policySettings } from "./penro-presets.js";
+import { resolveDefaultLambda, DEFAULT_ACTIVE_WORK_HYSTERESIS, policySettings } from "./penro-presets.js";
 
 /** [Exact Price Accounting] Cache-equivalent cost of 1 compaction turn + suffix KV cache rewrite. */
 export function computeFixedCompactionCost(
@@ -738,14 +738,16 @@ export function validateDeletionBoundary(decision, requestedIds) {
 export * from "./penro-rates.js";
 export * from "./penro-presets.js";
 
-export function resolveModelConservatism(model, override = "auto") {
+export function resolveModelConservatism(model, override = "auto", preset = "latest", hysteresis = DEFAULT_ACTIVE_WORK_HYSTERESIS) {
+  if (preset === "paper-v1") return { lambda: 1, activeWorkHysteresis: DEFAULT_ACTIVE_WORK_HYSTERESIS, fidelityContract: false };
   const light =
     override === "light" ||
+    (override === "auto" && resolveDefaultLambda(model) === 2) ||
     (override === "auto" && /\b(?:flash|lite|mini|haiku|nano|small|step-5)\b/i.test(model ?? ""));
   const lambda = Number.isFinite(override) && override > 0 ? override : light ? 2 : 1;
   return {
     lambda,
-    activeWorkHysteresis: DEFAULT_ACTIVE_WORK_HYSTERESIS,
+    activeWorkHysteresis: hysteresis,
     fidelityContract: light || lambda >= 2,
   };
 }
