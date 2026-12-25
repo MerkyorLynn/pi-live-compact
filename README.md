@@ -78,9 +78,20 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 策略源自 Xiangjin Xie（向近）的 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop)（[arXiv:2612.27532](https://arxiv.org/abs/2612.27532)），按 Apache-2.0 分发。移植基于 [dsh-live-compact v1.3.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact)。详见 `NOTICE` 和 `LICENSE-PENRO`。
 
+## v0.3.0 实测基准（双模型前后端 64 场审计）
+
+Pi 1.7.0 · **STEP-5 & HY4 Flash** · 前端 WebUniverse 40 题（782 项）+ 后端 12 题八轮马拉松（552 项），全量 64 场通过严格审计：
+
+- **前端 40 题**：`appendOnlyReasoningGuard` 识别签名推理块零破缓存，未缓存计费输入较 `v0.1.8` 骤降 **`-37.94%`**（**STEP-5 `-72.20%`**、**HY4 Flash `-19.39%`**）、较原版 Pi **`-10.03%`**；总输入 **`-9.03%`**；加权 KV 缓存命中 **`98.71%`**（**STEP-5 `99.26%`**、**HY4 `98.50%`**，HY4 检查项 `382/391` 较原版 `+3` 项）；STEP-5 总耗时较原版快 **`-25.01%`**、较 `v0.1.8` 快 **`-49.03%`**。
+- **后端 12 题八轮马拉松**：双模型一次全过 **`12/12 · 552/552（100% 满分）`**，较干净原版总输入 **`-7.42%`**（STEP-5 **`-11.53%`**、耗时快 **`-3.67%`**），并彻底消除原版 STEP-5 首轮 `3-coldstore` 膨胀至 589K 的 68 分钟死循环事故（含首轮实测总耗降 **`-55.32%`**）。
+
+![Pi Live Compact v0.3.0 双模型前后端全量实测对比](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/main/docs/benchmark-pi-v030-fe-be.png)
+
+> 注：论文对齐长程基准（`arXiv:2612.27532` · `HY4 Flash`）中 LongDS 94/94 已完赛（成功率 `45/94 → 48/94 +3.19 pp`、总输入 `-20.7%`、未缓存 `-31.6%`、峰值 `-40.0%`、KV `+0.39 pp`、耗时 `-16.0%` 五维全胜），待 Multi-step SWE 全部收尾后同步补齐论文对齐总图。
+
 ## 0.1.8 历史测试
 
-以下数据均来自既有版本。v0.3.0 尚无同口径模型基准。
+以下数据均来自历史版本 `0.1.8`。
 
 ![Pi Live Compact 0.1.8 三模型固定 20 题汇总（HY4 Flash + GLM-5.3 Flash + STEP-5，60 题）](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/main/docs/benchmark-pi-0.1.8.png)
 
