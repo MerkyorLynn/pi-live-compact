@@ -33,7 +33,9 @@ export async function checkSession(core, root) {
   await once(provider, "listening");
   const baseUrl = "http://127.0.0.1:" + provider.address().port + "/v1";
   let session;
+  const previousStatus = process.env.PI_LIVE_COMPACT_STATUS;
   try {
+    process.env.PI_LIVE_COMPACT_STATUS = "0";
     const sdk = name => import(pathToFileURL(join(core, name + ".js")).href);
     const { AuthStorage } = await sdk("auth-storage");
     const { ModelRuntime } = await sdk("model-runtime");
@@ -59,26 +61,42 @@ export async function checkSession(core, root) {
       settingsManager, resourceLoader: loader, sessionManager: manager });
     assert.deepEqual(opened.extensionsResult.errors, []);
     session = opened.session;
-    const status = new Map(), widgets = new Map(), notifications = [];
+    const status = [], widgets = new Map(), notifications = [];
     await session.bindExtensions({ uiContext: {
-      setStatus: (key, value) => status.set(key, value),
+      setStatus(key, value) { if (key === "live-compact") status.push(value); },
       setWidget: (key, value) => widgets.set(key, value),
       notify: text => notifications.push(text),
     } });
     const command = args => session.prompt("/live-compact " + args);
     await command("status");
-    assert.match(notifications.at(-1), /Live Compact/);
+    assert.match(notifications.at(-1), /Live Compact[\s\S]*statusbar off$/);
     await command("panel on");
     assert.equal(widgets.get("live-compact").length, 3);
+    assert.deepEqual(status, []);
+    await command("statusbar on");
+    assert.match(status.at(-1), /^LC\[/);
     await command("preset paper-v1");
-    assert.match(status.get("live-compact"), /paper-v1/);
+    assert.match(status.at(-1), /paper-v1/);
+    status.length = 0;
+    widgets.clear();
+    await session.reload();
+    assert.match(status.at(-1), /paper-v1/);
+    assert.equal(widgets.get("live-compact").length, 3);
     await command("freeze");
-    assert.match(status.get("live-compact"), /frozen/);
+    assert.match(status.at(-1), /frozen/);
     await command("unfreeze");
-    assert.doesNotMatch(status.get("live-compact"), /frozen/);
+    assert.doesNotMatch(status.at(-1), /frozen/);
     await command("preset experimental");
-    assert.match(status.get("live-compact"), /experimental/);
+    assert.match(status.at(-1), /experimental/);
+    status.length = 0;
+    await command("status-bar off");
+    assert.deepEqual(status, [undefined]);
+    delete process.env.PI_LIVE_COMPACT_STATUS;
+    await session.reload();
+    await command("help");
+    assert.match(notifications.at(-1), /statusbar on\|off[\s\S]*statusbar off$/);
     await command("preset latest");
+    assert.match(widgets.get("live-compact")[0], /latest/);
     await command("widget off");
     assert.equal(widgets.get("live-compact"), undefined);
     assert.equal(requests.length, 0);
@@ -89,12 +107,15 @@ export async function checkSession(core, root) {
     assert.equal(requests.length, 3, "Expected a stage notice followed by a solo tool round");
     assert.ok(result && !result.isError, JSON.stringify(result?.content));
     assert.equal(entries.filter(e => e.type === "context_edit").length, 1);
+    assert.deepEqual(status, [undefined]);
     const last = JSON.stringify(requests.at(-1).messages);
     assert.ok(last.includes("<penro_directory>") && !last.includes("historical work"));
     assert.ok(!JSON.stringify(entries).includes("<live_compact_notice>"));
     const reopened = SessionManager.open(manager.getSessionFile()).buildSessionProjection();
     assert.ok(JSON.stringify(reopened.messages).includes("<penro_directory>"));
   } finally {
+    if (previousStatus === undefined) delete process.env.PI_LIVE_COMPACT_STATUS;
+    else process.env.PI_LIVE_COMPACT_STATUS = previousStatus;
     session?.dispose();
     provider.closeAllConnections();
     provider.close();

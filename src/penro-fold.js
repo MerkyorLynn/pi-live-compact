@@ -111,9 +111,26 @@ export function makeGrant(groups, decision, tier, prior) {
   };
 }
 
+// groupsOf prefixes Pi entry IDs (eight hex digits or a UUID) with r or x.
+// Also accept the six-digit notice form used by DSH.
+const rangeEndpoint = /^[rx](?:\d{6}|[a-f0-9]{8}(?:(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?)$/;
+
+function normalizeRange(change) {
+  if (typeof change?.start_id !== "string" || !change.start_id.includes("..")) return change;
+  if (Object.hasOwn(change, "end_id")) {
+    throw Error('Use a single start_id when end_id is provided. For A..B use {start_id: "A", end_id: "B"}.');
+  }
+  const ids = change.start_id.split("..");
+  if (ids.length !== 2 || !ids.every(id => rangeEndpoint.test(id))) {
+    throw Error("Invalid start_id range. Use two listed IDs as start_id and end_id, or omit end_id for one group.");
+  }
+  return { ...change, start_id: ids[0], end_id: ids[1] };
+}
+
 export function planFold(groups, grant, changes) {
-  if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   if (!Array.isArray(changes) || !changes.length || changes.length > 8) throw Error("Expected 1–8 changes");
+  changes = changes.map(normalizeRange);
+  if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   const work = [], summaries = [];
   let previous = -1;
   const plans = changes.map(change => {
@@ -128,9 +145,15 @@ export function planFold(groups, grant, changes) {
     const { start_id, end_id = start_id, text, correction, override } = change;
     const start = groups.findIndex(g => g.id === start_id);
     const end = groups.findIndex(g => g.id === end_id);
-    if (start <= previous || end < start || end >= groups.length - 1 ||
-        (text !== null && (typeof text !== "string" || !text.trim() || text.length > 32000 ||
-          /<\/?penro_directory\b|\[shadow:fold:/i.test(text)))) throw Error("Invalid fold range or summary");
+    if (start < 0) throw Error("Unknown start_id. Copy the first ID of your range from the current notice.");
+    if (end < 0) throw Error("Unknown end_id. Copy the last ID of your range from the current notice or omit it for one group.");
+    if (start <= previous) throw Error("Fold ranges must be in notice order and cannot overlap.");
+    if (end < start) throw Error("Reversed fold range. end_id must follow start_id in notice order.");
+    if (end >= groups.length - 1) throw Error("Protected fold range. The current tool call cannot be folded.");
+    if (text !== null && (typeof text !== "string" || !text.trim() || text.length > 32000 ||
+        /<\/?penro_directory\b|\[shadow:fold:/i.test(text))) {
+      throw Error("Invalid fold summary. Use nonempty text up to 32000 characters without archive markers, or null to delete.");
+    }
     previous = end;
     const span = groups.slice(start, end + 1);
     for (const g of span) {

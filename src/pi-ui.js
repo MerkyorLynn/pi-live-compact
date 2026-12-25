@@ -5,6 +5,8 @@ import { isPersisted, savePreferences } from "./shadow.mjs";
 
 const key = "live-compact";
 const tokens = n => Math.abs(n) < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + "K";
+// Keep the environment default out of the saved session preferences.
+const showStatusbar = state => state.statusbar ?? state.penro.settings.statusbar;
 
 function lines(state, compact = false) {
   const { stats, settings, policy, window, latest, grant } = state.penro;
@@ -28,32 +30,42 @@ function lines(state, compact = false) {
   ];
 }
 
-export function clearUi(ui) {
-  ui?.setStatus?.(key, undefined);
-  ui?.setWidget?.(key, undefined);
+export function clearUi(ui, state) {
+  if (!state.penro || state.owner) return;
+  if (showStatusbar(state)) ui?.setStatus?.(key, undefined);
+  if (state.panel) ui?.setWidget?.(key, undefined);
 }
 
 export function refreshUi(ctx, state) {
   if (!ctx?.ui || !state.penro || state.owner) return;
-  ctx.ui.setStatus?.(key, lines(state, true));
+  if (showStatusbar(state)) ctx.ui.setStatus?.(key, lines(state, true));
   if (state.panel) ctx.ui.setWidget?.(key, lines(state));
 }
 
 export function registerControls(pi, access) {
-  const usage = "/live-compact status | panel on|off | widget on|off | preset latest|paper-v1|experimental | freeze | unfreeze";
+  const usage = "/live-compact status | help | statusbar on|off | status-bar on|off | panel on|off | widget on|off | preset latest|paper-v1|experimental | freeze | unfreeze";
   pi.registerCommand?.(key, {
     description: usage,
     async handler(args, ctx) {
       const state = access(ctx);
       const cmd = args.trim().replace(/\s+/g, " ");
       const value = cmd.split(" ")[1];
-      let message = usage;
-      if (state.owner) message = "Live Compact standby (" + state.owner + ")";
-      else if (!cmd || cmd === "status") message = lines(state).join("\n");
-      else if (/^(panel|widget) (on|off)$/.test(cmd)) {
+      const visible = !state.owner && showStatusbar(state);
+      const visibility = "statusbar " + (visible ? "on" : "off");
+      let message = usage + "\n" + visibility;
+      let save = false;
+      if (state.owner) message = "Live Compact standby (" + state.owner + ") · " + visibility + (cmd === "help" ? "\n" + usage : "");
+      else if (!cmd || cmd === "status") message = [...lines(state), visibility].join("\n");
+      else if (/^status-?bar (on|off)$/.test(cmd)) {
+        state.statusbar = value === "on";
+        if (visible && !state.statusbar) ctx.ui?.setStatus?.(key, undefined);
+        message = "Live Compact statusbar " + value;
+        save = true;
+      } else if (/^(panel|widget) (on|off)$/.test(cmd)) {
         state.panel = value === "on";
         if (!state.panel) ctx.ui?.setWidget?.(key, undefined);
         message = "Live Compact panel " + value;
+        save = true;
       } else if (/^preset (latest|paper-v1|experimental|vnext)$/.test(cmd) || /^(freeze|unfreeze)$/.test(cmd)) {
         if (value) {
           state.preset = resolvePreset(value);
@@ -66,9 +78,10 @@ export function registerControls(pi, access) {
           state.pending = [];
           message = "Live Compact " + (state.frozen ? "frozen" : "unfrozen");
         }
-        if (!isPersisted(ctx.sessionManager) || !savePreferences(state.sessionId, state.shadowPath, state)) {
-          message += " (memory only)";
-        }
+        save = true;
+      }
+      if (save && (!isPersisted(ctx.sessionManager) || !savePreferences(state.sessionId, state.shadowPath, state))) {
+        message += " (memory only)";
       }
       refreshUi(ctx, state);
       ctx.ui?.notify?.(message, "info");

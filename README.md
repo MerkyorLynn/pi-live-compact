@@ -1,10 +1,12 @@
 # Pi Live Compact
 
+[English](README.en.md)
+
 <p align="center">
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-**v0.3.0 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
+**v0.3.1 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
 
 ## v0.3.0 实测基准（双模型前后端 64 场 + 论文对齐 206 场全量终判）
 
@@ -44,13 +46,16 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 | 命令 | 效果 |
 | --- | --- |
-| `/live-compact status` | 显示当前会话状态 |
+| `/live-compact status`、`/live-compact help` | 查看会话状态或命令用法，两者都显示当前的 `statusbar` 开关 |
+| `/live-compact statusbar off`、`/live-compact statusbar on` | 立即隐藏或恢复底部单行状态栏，`status-bar` 是 `statusbar` 的别名 |
 | `/live-compact panel on`、`panel off` | 显示或隐藏三行面板，`widget` 是 `panel` 的别名 |
 | `/live-compact preset latest` | 切换预设，可改用 `vnext`、`paper-v1` 或 `experimental`。切换会清除旧的折叠授权和策略估计 |
 | `/live-compact freeze` | 显示 `frozen`，暂停新增归档、剪裁、折叠和邀请。已有摘要、卡片和召回仍可用 |
 | `/live-compact unfreeze` | 恢复本会话的编辑和邀请 |
 
-持久化会话把手动选择的预设和冻结状态保存在私有 Shadow 目录的 `.settings` 中。内存会话仅在本次运行生效。分叉保留 Pi 投影中的既有消息，使用子会话自己的设置、计数和归档。父会话的备份只能在父会话中召回。
+底部单行状态栏默认显示。启动 Pi 前设置 `PI_LIVE_COMPACT_STATUS=0`（也接受 `false` 或 `off`）可默认隐藏。用 `/live-compact statusbar on|off` 或 `/live-compact status-bar on|off` 可在当前会话覆盖环境设置。状态栏和三行面板独立开关，隐藏任一项都不影响压缩和命令。
+
+持久化会话把手动选择的预设、冻结状态、状态栏和面板开关保存在私有 Shadow 目录的 `.settings` 中。内存会话仅在本次运行生效。分叉保留 Pi 投影中的既有消息，使用子会话自己的设置、计数和归档。父会话的备份只能在父会话中召回。
 
 默认预设 `latest`（别名 `vnext`）和 `experimental` 自动对 DeepSeek Flash 使用 λ=2，支持带日期和 `[1m]` 的模型名。`paper-v1` 始终使用 λ=1、活动工作迟滞倍数 2。`experimental` 对每轮归档重访去重并衰减其影响，安静轮次使 τ 回落，按压缩间隔估算保留步数，最多跟踪最近 256 条待确认的入口归档。
 
@@ -60,7 +65,9 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 2. **L2** 沿用下文的自适应任务护栏。只在后续投影确认卡片已应用后，才按净节省量调整 Penro 的租金和上下文变化基线。再次裁剪预览也须净省至少 200 token，并保留归档指针。
 3. **L3** 用历史工作积累的缓存成本、重写成本、模型价格阶梯和剩余窗口决定何时邀请折叠。临时通知只出现在本次请求中，最多 8 项、估计 800 token。只接受单独发出的 `live_compact_context` 调用。模型用 `fold` 或其别名 `replace` 提交有序的 `changes`，每项包含 `start_id`、可选的 `end_id` 和摘要 `text`。工具返回 `queued` 后，扩展会在匹配的 `turn_end` 再核对备份、用户、模型和完整配对，向 Pi 提交一组 `context_edit`，提供摘要时保留首条助手消息并隐藏其余已完成条目。Pi 逐条持久化草稿。原始会话文件仍保有旧条目。
 
-仅在当前邀请列出的范围内操作。单项 `text: null` 会先将完整原文存入 `fold:<id>`，再隐藏整组助手调用及对应结果。合并不相邻的摘要时，按出现顺序提交两项，中间条目保持原样。以下 ID 仅作示例。
+范围 `A..B` 对应 `{"start_id":"A","end_id":"B"}`，包含两端。单项只填 `start_id`，省略 `end_id`。省略 `end_id` 时也可把范围写成 `"start_id":"A..B"`。范围内的各组必须在本次邀请中列出，顺序连续、类型相同且属于同一用户回合。
+
+单项 `text: null` 会先将完整原文存入 `fold:<id>`，再隐藏整组助手调用及对应结果。合并不相邻的摘要时，按出现顺序提交两项，中间条目保持原样。以下 ID 仅作示例。
 
 ```json
 {"action":"fold","changes":[{"start_id":"x2","text":null},{"start_id":"x5","text":"合并后的状态"}]}
@@ -114,7 +121,7 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 三种预设、冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
+| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.1` | 三种预设、冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
 | **[dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** | `v1.3.0` | Penro Loop v1.2.0 三层融合、Web 底部遥测胶囊与会话冻结 | `dsh plugin add dsh-live-compact` | [1.1.17 历史成绩](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md) 49/60，Rubric 1,154/1,173 |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
@@ -161,6 +168,7 @@ POSIX 上备份目录使用 `0700`，文件使用 `0600`。Windows 无 ACL 保�
 
 | 环境变量 | 默认 | 用法 |
 | --- | ---: | --- |
+| `PI_LIVE_COMPACT_STATUS` | 1 | 设为 `0`、`false` 或 `off` 默认隐藏单行状态栏。会话中显式选择的开关优先 |
 | `PI_LIVE_COMPACT_PRESET` | latest | 未设置时读取 `PENRO_PRESET`，支持 latest、vnext、paper-v1、experimental |
 | `PI_LIVE_COMPACT_HYSTERESIS` | 2 | 活动工作首次折叠的迟滞倍数，须为正数，paper-v1 固定为 2 |
 | `PI_LIVE_COMPACT_LOCAL_CUT` | 1 | 允许本地剪裁 |

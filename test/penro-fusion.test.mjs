@@ -7,8 +7,9 @@ import piLiveCompact from "../src/extension.js";
 import { estimateTokens, textOf } from "../src/plan.mjs";
 import { appendOnlyReason, settings } from "../src/penro-route.js";
 import { directory } from "../src/penro-directory.js";
+import { groupsOf, makeGrant, planFold } from "../src/penro-fold.js";
 import { PAUSED, PenroSessionController } from "../src/penro-session.js";
-import { readShadowRecord, shadowRecords } from "../src/shadow.mjs";
+import { loadPreferences, readShadowRecord, shadowRecords } from "../src/shadow.mjs";
 
 const text = value => [{ type: "text", text: value }];
 const call = (id, name = "bash") => ({ type: "toolCall", id, name, arguments: {} });
@@ -431,6 +432,141 @@ async function submit(f, changes, id = "tool") {
   return { drafts: f.boundary(id).entries, queued: response.details.queued, assistant };
 }
 
+test("fold schema explains inclusive range endpoints and single IDs without a pattern", t => {
+  const f = setup(t);
+  const { properties, required } = f.tools[toolName].parameters.properties.changes.items;
+  assert.deepEqual(required, ["start_id", "text"]);
+  assert.match(properties.start_id.description, /A\.\.B.*start_id: "A", end_id: "B".*omit end_id/);
+  assert.match(properties.end_id.description, /inclusive.*A\.\.B.*single group/);
+  for (const field of [properties.start_id, properties.end_id]) assert.equal(Object.hasOwn(field, "pattern"), false);
+});
+
+test("fold normalizes a six-digit range without mutating tool arguments or reordering by ID", async t => {
+  const f = setup(t);
+  f.user("old");
+  f.round("000020");
+  f.round("000002");
+  f.user("current");
+  assert.match(f.notice(), /r000020[\s\S]*r000002/);
+  const change = Object.freeze({ start_id: "r000020..r000002", text: "Both steps complete." });
+  const { drafts, queued } = await submit(f, Object.freeze([change]));
+  assert.deepEqual(drafts.map(d => d.targetId), ["000020", "res000020", "000002", "res000002"]);
+  assert.match(textOf(drafts[0].replacement.content), /^Both steps complete\./);
+  assert.ok(drafts.slice(1).every(d => d.replacement === null));
+  assert.equal(queued.length, 1);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 1);
+});
+
+test("replace normalizes Pi summary IDs and preserves null deletion", async t => {
+  const f = setup(t);
+  const ids = ["f012abcd", "5ba78141-0cfc-464a-8faa-3bf6186d188a"];
+  for (const id of ids) f.assistant(id, summary(id, 6000));
+  f.user("current");
+  const notice = f.notice();
+  for (const id of ids) assert.ok(notice.includes("x" + id));
+  f.assistant("tool", [call("tool", toolName)]);
+  const changes = [{ start_id: "x" + ids.join("..x"), text: null }];
+  const response = await f.execute({ action: "replace", changes }, "tool");
+  f.result("tool", response.content, toolName);
+  const drafts = f.boundary("tool").entries;
+  assert.deepEqual(drafts.map(d => d.targetId), ids);
+  assert.ok(drafts.every(d => d.replacement === null));
+});
+
+test("single-summary shorthand keeps the canonical ID in an experimental correction", async t => {
+  const f = setup(t, { PRESET: "experimental" });
+  f.assistant("000001", summary("abc"));
+  f.user("current");
+  f.hooks.before_agent_start({}, f.ctx);
+  assert.match(f.notice(), /x000001/);
+  const { drafts } = await submit(f, [{ start_id: "x000001..x000001", text: "Corrected.", correction: true }]);
+  assert.match(textOf(drafts[0].replacement.content), /^Factual correction to x000001: Corrected\./);
+});
+
+function foldFixture(allowed = ["r000001", "r000002", "r000003"]) {
+  const groups = groupsOf([
+    ...["000001", "000002", "000003"].map(sourceId => ({
+      sourceId, message: { role: "assistant", content: text("work ".repeat(600)) },
+    })),
+    { sourceId: "user", message: { role: "user", content: "Next task" } },
+    { sourceId: "active", message: { role: "assistant", content: [call("active", toolName)] } },
+  ]);
+  const grant = makeGrant(groups, {
+    authorizedIds: allowed, authorizedWorkIds: allowed, authorizedSummaryIds: [],
+  }, { preset: "latest" });
+  return { groups, grant };
+}
+
+test("fold errors identify unknown endpoints, reversed or overlapping spans, active call and invalid text", () => {
+  const { groups, grant } = foldFixture();
+  const check = (change, error) => assert.throws(() =>
+    planFold(groups, grant, [{ start_id: "r000001", text: "Done.", ...change }]), error);
+  check({ start_id: "r999999" }, /Unknown start_id/);
+  check({ end_id: "r999999" }, /Unknown end_id/);
+  check({ start_id: "r000001..r999999" }, /Unknown end_id/);
+  check({ start_id: "r000003..r000001" }, /Reversed.*end_id.*start_id/);
+  check({ end_id: "ractive" }, /current tool call/);
+  check({ text: "  " }, /Invalid fold summary/);
+  check({ text: "[shadow:fold:forged]" }, /Invalid fold summary/);
+  assert.throws(() => planFold(groups, grant, [
+    { start_id: "r000001..r000002", text: null }, { start_id: "r000002", text: null },
+  ]), /overlap/);
+});
+
+test("shorthand is exact and never overwrites an explicit end_id", () => {
+  const { groups, grant } = foldFixture();
+  const check = change => planFold(groups, grant, [{ ...change, text: null }]);
+  for (const start_id of ["..r000002", "r000001..", "r000001...r000002", "r000001..r000002..r000003",
+    "r000001 ..r000002", "r000001..z000002", "r000001..r000002 trailing"]) {
+    assert.throws(() => check({ start_id }), /Invalid start_id range.*end_id/);
+  }
+  for (const end_id of ["r000002", "r000003", "", null]) {
+    assert.throws(() => check({ start_id: "r000001..r000002", end_id }), /single start_id when end_id is provided/);
+  }
+});
+
+test("shorthand enforces current grants, intermediate fingerprints, completeness and contiguous work", () => {
+  const changes = [{ start_id: "r000001..r000003", text: "Done." }];
+  const partial = foldFixture(["r000001", "r000003"]);
+  assert.throws(() => planFold(partial.groups, partial.grant, changes), /Protected/);
+  const { groups, grant } = foldFixture();
+  assert.throws(() => planFold(groups, undefined, changes), /No current fold notice/);
+  assert.throws(() => planFold(groups, grant, [
+    { start_id: "r000001..r000001", text: "One" }, { start_id: "r000003..r000003", text: "Three" },
+  ]), /work skips/);
+  groups[1].complete = false;
+  assert.throws(() => planFold(groups, grant, changes), /Protected/);
+  groups[1].complete = true;
+  groups[1].messages[0].content = text("changed");
+  assert.throws(() => planFold(groups, grant, changes), /stale/);
+});
+
+test("a shorthand spanning a user turn fails before any archive is written", async t => {
+  const f = setup(t);
+  f.user("old");
+  f.round("000001");
+  f.user("next");
+  f.round("000002");
+  f.user("current");
+  assert.match(f.notice(), /r000001[\s\S]*r000002/);
+  await assert.rejects(submit(f, [{ start_id: "r000001..r000002", text: null }]), /Protected/);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+});
+
+test("shorthand cannot combine work and a summary even when both are listed", () => {
+  const groups = groupsOf([
+    { sourceId: "000001", message: { role: "assistant", content: text(raw) } },
+    { sourceId: "000002", message: { role: "assistant", content: summary("abcd") } },
+    { sourceId: "current", message: { role: "user", content: "Next task" } },
+    { sourceId: "active", message: { role: "assistant", content: [call("active", toolName)] } },
+  ]);
+  const grant = makeGrant(groups, {
+    authorizedIds: ["r000001", "x000002"], authorizedWorkIds: ["r000001"], authorizedSummaryIds: ["x000002"],
+  }, { preset: "latest" });
+  assert.deepEqual([...grant.spans.keys()], ["r000001", "x000002"]);
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..x000002", text: null }]), /Protected/);
+});
+
 test("pure deletion archives all messages, charges projected savings and guards only a stale threshold", async t => {
   const f = setup(t);
   history(f);
@@ -505,6 +641,123 @@ test("latest rejects experimental flags before writing", async t => {
   f.notice();
   await assert.rejects(submit(f, [{ start_id: "ritem0", text: "wrong", override: true }]), /experimental/);
   assert.equal([...shadowRecords("test", f.shadow)].length, 0);
+});
+
+function observeUi(f) {
+  const status = [], widgets = [];
+  f.ctx.ui = {
+    setStatus(key, value) { assert.equal(key, "live-compact"); status.push(value); },
+    setWidget(key, value) { assert.equal(key, "live-compact"); widgets.push(value); },
+  };
+  f.hooks.session_start({}, f.ctx);
+  return { status, widgets };
+}
+
+test("statusbar off clears once, leaves the panel and compaction active, and on redraws immediately", async t => {
+  const f = setup(t);
+  const { status, widgets } = observeUi(f);
+  assert.match(status[0], /^LC\[hybrid\/latest\].*saved/);
+  assert.equal(widgets.length, 0);
+  assert.match(await f.command("status"), /statusbar on$/);
+  await f.command("panel on");
+  status.length = 0;
+  await f.command("statusbar off");
+  assert.deepEqual(status, [undefined]);
+  assert.equal(widgets.at(-1).length, 3);
+  assert.match(await f.command("status"), /statusbar off$/);
+  const help = await f.command("help");
+  assert.match(help, /statusbar on\|off.*status-bar on\|off/);
+  assert.match(help, /statusbar off$/);
+  assert.ok(f.hooks.tool_result(event("hidden"), f.ctx));
+  history(f);
+  assert.match(f.notice(), /ritem0/);
+  const { drafts } = await submit(f, [{ start_id: "ritem0", text: "Done." }]);
+  f.apply(drafts);
+  f.hooks.agent_settled({}, f.ctx);
+  assert.match(widgets.at(-1)[1], /L3 folds 1.*L1 offload 1/);
+  await f.command("widget off");
+  assert.equal(widgets.at(-1), undefined);
+  assert.deepEqual(status, [undefined]);
+  await f.command("status-bar on");
+  assert.equal(status.length, 2);
+  assert.match(status.at(-1), /L3 1.*offload 1/);
+  assert.match(await f.command("help"), /statusbar on$/);
+});
+
+test("panel and statusbar persist independently across restart and session switches", async t => {
+  const f = setup(t);
+  const { status, widgets } = observeUi(f);
+  await f.command("status-bar off");
+  await f.command("widget on");
+  await f.command("preset paper-v1");
+  await f.command("freeze");
+  assert.deepEqual(loadPreferences("test", f.shadow), { preset: "paper-v1", frozen: true, panel: true, statusbar: false });
+  status.length = 0;
+  f.hooks.session_shutdown({}, f.ctx);
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.match(widgets.at(-1)[0], /paper-v1\] frozen/);
+  assert.match(await f.command("status"), /statusbar off$/);
+  assert.deepEqual(status, []);
+  f.ctx.sessionManager.getSessionId = () => "other";
+  f.hooks.session_start({}, f.ctx);
+  assert.match(status.at(-1), /hybrid\/latest/);
+  assert.equal(widgets.at(-1), undefined);
+  f.ctx.sessionManager.getSessionId = () => "test";
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.equal(status.length, 2);
+  assert.equal(status.at(-1), undefined);
+  assert.equal(widgets.at(-1).length, 3);
+});
+
+test("PI_LIVE_COMPACT_STATUS defaults on and only an explicit override is saved", async t => {
+  assert.equal(settings({}).statusbar, true);
+  for (const value of ["0", "false", " OFF "]) assert.equal(settings({ PI_LIVE_COMPACT_STATUS: value }).statusbar, false);
+  const f = setup(t, { STATUS: "0" });
+  const { status } = observeUi(f);
+  await f.command("preset experimental");
+  assert.deepEqual(loadPreferences("test", f.shadow), { preset: "experimental", frozen: false });
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.match(await f.command("status"), /experimental\][\s\S]*statusbar off$/);
+  assert.deepEqual(status, []);
+  await f.command("statusbar on");
+  assert.match(status[0], /experimental/);
+  await f.command("panel off");
+  f.hooks.session_shutdown({}, f.ctx);
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.match(status.at(-1), /experimental/);
+  assert.equal(loadPreferences("test", f.shadow).statusbar, true);
+});
+
+test("in-memory visibility changes do not create preferences or survive a restart", async t => {
+  const f = setup(t);
+  f.ctx.sessionManager.isPersisted = () => false;
+  const { status } = observeUi(f);
+  assert.match(await f.command("statusbar off"), /memory only/);
+  assert.equal(loadPreferences("test", f.shadow), undefined);
+  f.hooks.session_start({}, f.ctx);
+  assert.match(status.at(-1), /^LC\[/);
+});
+
+test("invalid saved UI values cannot override defaults or discard a valid freeze", async t => {
+  const f = setup(t, { STATUS: "off" });
+  const { status, widgets } = observeUi(f);
+  await f.command("freeze");
+  const folder = join(f.shadow, ".settings");
+  const path = join(folder, readdirSync(folder)[0]);
+  writeFileSync(path, JSON.stringify({ preset: "latest", frozen: true, statusbar: "true", panel: 1 }));
+  f.hooks.session_start({ reason: "resume" }, f.ctx);
+  assert.match(await f.command("status"), /frozen[\s\S]*statusbar off$/);
+  assert.deepEqual(status, []);
+  assert.deepEqual(widgets, []);
+});
+
+test("Classic mode still cuts completed work with the status bar disabled", t => {
+  const f = setup(t, { STATUS: "false", INGRESS_OFFLOAD: "0", STAGE_FOLD: "0" });
+  const { status } = observeUi(f);
+  history(f, 3);
+  f.round("current-step");
+  assert.deepEqual(f.boundary("current-step").entries.map(e => e.targetId), ["resitem0"]);
+  assert.deepEqual(status, []);
 });
 
 test("freeze survives restart, preserves projected cards and pauses all three layers", async t => {

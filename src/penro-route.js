@@ -10,6 +10,7 @@ export function settings(env = process.env) {
   const preset = resolvePreset(env.PI_LIVE_COMPACT_PRESET?.trim() || env.PENRO_PRESET?.trim() || "latest");
   return {
     preset,
+    statusbar: enabled("STATUS"),
     activeWorkHysteresis: Number.isFinite(hysteresis) && hysteresis > 0 ? hysteresis : DEFAULT_ACTIVE_WORK_HYSTERESIS,
     localCut: enabled("LOCAL_CUT"),
     ingressOffload: enabled("INGRESS_OFFLOAD"),

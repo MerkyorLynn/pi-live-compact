@@ -127,7 +127,7 @@ export default function piLiveCompact(pi) {
   }
 
   function switchSession(ctx, event) {
-    if (state.panel) clearUi(ctx?.ui);
+    clearUi(ctx?.ui, state);
     state.releaseShadow?.();
     const manager = ctx?.sessionManager;
     const id = sessionIdOf(manager);
@@ -159,7 +159,7 @@ export default function piLiveCompact(pi) {
     if (state.owner !== owner) {
       log({ event: "ownership", owner: owner === "penro-loop" || state.unsafeFork ? owner : owner ? "billion" : "live_compact", reason: owner ?? "peer_absent" });
       if (owner) {
-        clearUi(ctx?.ui);
+        clearUi(ctx?.ui, state);
         state.penro?.invalidate();
         if (state.penro) {
           state.penro.proposed = undefined;
@@ -183,7 +183,7 @@ export default function piLiveCompact(pi) {
     }
   });
   pi.on("session_shutdown", (_, ctx) => {
-    clearUi(ctx?.ui);
+    clearUi(ctx?.ui, state);
     switchSession();
   });
 

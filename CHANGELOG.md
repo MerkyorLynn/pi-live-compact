@@ -1,3 +1,8 @@
+## 0.3.1 - 2026-12-26
+
+- 新增 `/live-compact statusbar on|off`（别名 `status-bar`），可单独隐藏底部单行状态栏。设 `PI_LIVE_COMPACT_STATUS=0`、`false` 或 `off` 可默认隐藏。会话分别保存状态栏和三行面板的选择，`status` 与 `help` 显示状态栏开关（#11）。
+- 为 `live_compact_context` 说明折叠范围的起止 ID。`fold` 和 `replace` 在省略 `end_id` 时支持 `A..B` 简写，沿用原有授权、连续性和保护检查。无效端点、范围顺序和摘要内容分别给出提示（DSH #150）。
+
 ## 0.3.0 - 2026-12-24
 
 - 对齐 Xiangjin Xie（向近）的 Penro Loop v1.2.0。支持 latest（含 vnext）、paper-v1 和 experimental，新增活动工作迟滞配置与 DeepSeek Flash 识别。实验预设支持事实更正、原位改写、归档重访衰减和按压缩间隔计算的保留成本。

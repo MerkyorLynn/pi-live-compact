@@ -50,7 +50,8 @@ export function contextTool(access) {
       target: string(300), query: string(512), queries: array(string(512)),
       offset: integer, limit: integer, charOffset: integer,
       changes: array(object({
-        start_id: string(256), end_id: string(256),
+        start_id: { ...string(256), description: 'First group ID from the current notice. For A..B use {start_id: "A", end_id: "B"}. For one group use its ID and omit end_id.' },
+        end_id: { ...string(256), description: 'Last group ID, inclusive ("B" in A..B). Omit for a single group. All groups must be adjacent, listed and of one type within one user turn.' },
         text: { [kind]: "Union", anyOf: [string(32000), { [kind]: "Null", type: "null" }] },
         correction: { [kind]: "Boolean", type: "boolean", description: "Experimental only. Append a factual correction for one summary at the tail." },
         override: { [kind]: "Boolean", type: "boolean", description: "Experimental only. Permit a non-shrinking rewrite of one summary in place." },
