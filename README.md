@@ -6,6 +6,17 @@
 
 **v0.3.0 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
 
+## v0.3.0 实测基准（双模型前后端 64 场审计）
+
+Pi 1.7.0 · **STEP-5 & HY4 Flash** · 前端 WebUniverse 40 题（782 项）+ 后端 12 题八轮马拉松（552 项），全量 64 场通过严格审计：
+
+- **前端 40 题**：`appendOnlyReasoningGuard` 识别签名推理块零破缓存，未缓存计费输入较 `v0.1.8` 骤降 **`-37.94%`**（**STEP-5 `-72.20%`**、**HY4 Flash `-19.39%`**）、较原版 Pi **`-10.03%`**；总输入 **`-9.03%`**；加权 KV 缓存命中 **`98.71%`**（**STEP-5 `99.26%`**、**HY4 `98.50%`**，HY4 检查项 `382/391` 较原版 `+3` 项）；STEP-5 总耗时较原版快 **`-25.01%`**、较 `v0.1.8` 快 **`-49.03%`**。
+- **后端 12 题八轮马拉松**：双模型一次全过 **`12/12 · 552/552（100% 满分）`**，较干净原版总输入 **`-7.42%`**（STEP-5 **`-11.53%`**、耗时快 **`-3.67%`**），并彻底消除原版 STEP-5 首轮 `3-coldstore` 膨胀至 589K 的 68 分钟死循环事故（含首轮实测总耗降 **`-55.32%`**）。
+
+![Pi Live Compact v0.3.0 双模型前后端全量实测对比](docs/benchmark-pi-v030-fe-be.png)
+
+> 注：论文对齐长程基准（`arXiv:2612.27532` · `HY4 Flash`）中 LongDS 94/94 已完赛（成功率 `45/94 → 48/94 +3.19 pp`、总输入 `-20.7%`、未缓存 `-31.6%`、峰值 `-40.0%`、KV `+0.39 pp`、耗时 `-16.0%` 五维全胜），待 Multi-step SWE 全部收尾后同步补齐论文对齐总图。
+
 ## 选择模式
 
 | 模式 | 环境变量 | 行为 |
@@ -78,41 +89,23 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 策略源自 Xiangjin Xie（向近）的 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop)（[arXiv:2612.27532](https://arxiv.org/abs/2612.27532)），按 Apache-2.0 分发。移植基于 [dsh-live-compact v1.3.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact)。详见 `NOTICE` 和 `LICENSE-PENRO`。
 
-## v0.3.0 实测基准（双模型前后端 64 场审计）
+<details>
+<summary>历史版本测试归档 · v0.1.8 / v0.1.4（已由上方 v0.3.0 实测替代）</summary>
 
-Pi 1.7.0 · **STEP-5 & HY4 Flash** · 前端 WebUniverse 40 题（782 项）+ 后端 12 题八轮马拉松（552 项），全量 64 场通过严格审计：
-
-- **前端 40 题**：`appendOnlyReasoningGuard` 识别签名推理块零破缓存，未缓存计费输入较 `v0.1.8` 骤降 **`-37.94%`**（**STEP-5 `-72.20%`**、**HY4 Flash `-19.39%`**）、较原版 Pi **`-10.03%`**；总输入 **`-9.03%`**；加权 KV 缓存命中 **`98.71%`**（**STEP-5 `99.26%`**、**HY4 `98.50%`**，HY4 检查项 `382/391` 较原版 `+3` 项）；STEP-5 总耗时较原版快 **`-25.01%`**、较 `v0.1.8` 快 **`-49.03%`**。
-- **后端 12 题八轮马拉松**：双模型一次全过 **`12/12 · 552/552（100% 满分）`**，较干净原版总输入 **`-7.42%`**（STEP-5 **`-11.53%`**、耗时快 **`-3.67%`**），并彻底消除原版 STEP-5 首轮 `3-coldstore` 膨胀至 589K 的 68 分钟死循环事故（含首轮实测总耗降 **`-55.32%`**）。
-
-![Pi Live Compact v0.3.0 双模型前后端全量实测对比](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/main/docs/benchmark-pi-v030-fe-be.png)
-
-> 注：论文对齐长程基准（`arXiv:2612.27532` · `HY4 Flash`）中 LongDS 94/94 已完赛（成功率 `45/94 → 48/94 +3.19 pp`、总输入 `-20.7%`、未缓存 `-31.6%`、峰值 `-40.0%`、KV `+0.39 pp`、耗时 `-16.0%` 五维全胜），待 Multi-step SWE 全部收尾后同步补齐论文对齐总图。
-
-## 0.1.8 历史测试
-
-以下数据均来自历史版本 `0.1.8`。
-
-![Pi Live Compact 0.1.8 三模型固定 20 题汇总（HY4 Flash + GLM-5.3 Flash + STEP-5，60 题）](https://raw.githubusercontent.com/MerkyorLynn/pi-live-compact/main/docs/benchmark-pi-0.1.8.png)
+以下数据均来自历史版本 `0.1.8`（[0.1.8 三模型对照图](docs/benchmark-pi-0.1.8.png)）。
 
 Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑5 (`1M`)** 以相同题序、夹具和锁定评分器各完成 20 道 WebUniverse（合计 **60 题 / 1,173 项 Rubric**，单臂连续持久化会话，全部 `60/60 clean`，`124/124` 份 v3 备份逐字节校验通过）：
 
 - **三模型合计（60 题）**：**0.1.8（自适应任务护栏）**整题 **`40/60 (66.7%)`**（较原版 Pi `38/60` **`+2`**，与 `0.1.7` 持平）、Rubric **`1,126/1,173 (96.0%)`**（较原版 **`+21`**、较 `0.1.7` **`+10`**）、Reward **`57.4244`**（**`+0.9254` vs 原版 / `+0.4333` vs `0.1.7`**）；总 Prompt token **`146.5M`**（**`−30.5%` / `−46.7%`**），总输出 **`575.9k`**（**`−16.6%` / `−35.5%`**），总调用 **`990`** 步（**`−6.6%` / `−26.5%`**）；同任务重读已裁文件 **`79 → 0`**，同任务小切 **`204 → 2`**，批次数 **`152 → 54`**，总墙钟较 `0.1.7` 快 **`7.1%`（`−967.3 s`）**。
-- **HY4 Flash (`1M`)**：**`17/20 (85.0%)`**（**`+2` vs 原版 / `+2` vs `0.1.7`**）、**`386/391 (98.7%)`**（**`+7` vs 原版 / `+11` vs `0.1.7`**，vs `0.1.7` **2 胜 0 负 18 平**，`#15 12059` 恢复 `12 → 17/17`）、Reward **`19.7061`**；平均 / 峰值上下文 **`206,727 / 360,356`**（**`−22.6% / −26.4%`**），计分墙钟 **`3,365.9 s`**（快于原版 `3,389.5 s`，较 `0.1.7` 快 **`20.9%`**），`40/40` 刀全部为 `lag=1` 跨题单批、`0` 重试。
-- **GLM‑5.3 Flash (`200K`)**：**`10/20`**（**`+2` vs 原版 `8/20`**）、**`366/391 (93.6%)`**（**`+15`**，7 胜 3 负 10 平）、Reward **`18.5943`**（**`+0.7253`**）、调用 `305` 步（**`−10.0%` vs 原版 / `−31.2%` vs `0.1.7`**）、同任务重复 `read` **`10 → 0`**（`0.1.8` 全 3 轮 60 题均值 **`363.0/391`**）。
-- **STEP‑5 (`1M`)**：**`13/20`**、**`374/391 (95.7%)`**（较 `0.1.7` **`+4`**，`#7 12054` 恢复 **`13 → 21/21`**，与原版 `375/391` 仅差 `1` 项）；平均 / 峰值上下文 **`127,545 / 249,995`**（较原版 **`−47.4% / −48.9%`**、较 `0.1.7` **`−58.6% / −57.4%`**），总 Prompt **`35.7M`（`−59.8%`）**，输出 **`158.4k`（`−41.1%`）**，同任务小切 **`109 → 0`**、重读已裁 **`73 → 0`**、`grep` **`32 → 0`**。
+- **HY4 Flash (`1M`)**：**`17/20 (85.0%)`**（**`+2` vs 原版 / `+2` vs `0.1.7`**）、**`386/391 (98.7%)`**（**`+7` vs 原版 / `+11` vs `0.1.7`**），Reward **`19.7061`**；平均 / 峰值上下文 **`206,727 / 360,356`**（**`−22.6% / −26.4%`**），计分墙钟 **`3,365.9 s`**。
+- **GLM‑5.3 Flash (`200K`)**：**`10/20`**（**`+2` vs 原版 `8/20`**）、**`366/391 (93.6%)`**（**`+15`**）、Reward **`18.5943`**（**`+0.7253`**）、调用 `305` 步（**`−10.0%` vs 原版 / `−31.2%` vs `0.1.7`**）。
+- **STEP‑5 (`1M`)**：**`13/20`**、**`374/391 (95.7%)`**（较 `0.1.7` **`+4`**）；平均 / 峰值上下文 **`127,545 / 249,995`**（较原版 **`−47.4% / −48.9%`**），总 Prompt **`35.7M`（`−59.8%`）**。
 
 [0.1.8 三模型逐题 Markdown](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) · [结构化 JSON](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.json) · [HY4 Flash 对照图](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-hy4flash-0.1.8.png) · [GLM-5.3 对照图](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-glm53-0.1.8.png) · [STEP-5 对照图](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-step5-0.1.8.png)
 
-> 耗时与缓存说明：0.1.8 三路均于 `2026-12-09` 直连完成（990 步仅 3 次重试，HY4 `0` 重试）。HY4 Flash 单步快于原版（`7.38` vs `8.51 s/步`，计分墙钟 `3,365.9` vs `3,389.5 s`）；GLM-5.3 与 STEP-5 跑于午间高峰，单步延迟高于 `12-08` 晚间基线（GLM `10.63` vs `5.16 s/步`，STEP-5 `18.51` vs `9.31 s/步`），三模型总墙钟 `12,653.7 s`（较 `0.1.7` 省 `967.3 s`）；插件 990 步边界评估累计仅 **`3.27 s`**（较 `0.1.7` 降 `33.6%`）。原始缓存命中 `96.76%`，剔除上游 `cr=0` 冷启分片后为 HY4 `98.74%`、GLM `97.58%`、STEP-5 `97.77%`。
+历史报告：[0.1.7 GLM-5.3](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.7.md) · [0.1.6](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.6.json) · [0.1.5](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-three-way-0.1.5.json) · [0.1.4 原图](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png) · [0.1.4 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [STEP5 观察](docs/benchmark-pi-step5-postrelease-2026-11-16.md) · [历史模型记录 (STEP5)](docs/benchmark-pi-step5-2026-11-14.md) · [DS V4.1](docs/benchmark-pi-dsv41-2026-11-14.md)
 
-历史报告包括 [0.1.7 GLM-5.3 报告](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.7.md)（`12/20`、`371/391`，含微基准）、[0.1.6 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-0.1.6.json)（`0.1.6` 显式 20k 为 `6/20`、`356/391`）、[0.1.5 三组对照](https://github.com/MerkyorLynn/pi-live-compact/blob/v0.1.8/docs/benchmark-pi-glm53-three-way-0.1.5.json)和 [0.1.5 发布评测](https://github.com/MerkyorLynn/pi-live-compact/pull/2)。
-
-0.1.4 GLM-5.3 Flash 历史报告： [原对照图](docs/benchmark-pi-glm53-0.1.4-2026-11-16.png) · [逐题 Markdown](docs/benchmark-pi-glm53-0.1.4-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-glm53-0.1.4-2026-11-16.json)
-
-发布后非阻断 STEP5 观察： [逐题 Markdown](docs/benchmark-pi-step5-postrelease-2026-11-16.md) · [结构化 JSON](docs/benchmark-pi-step5-postrelease-2026-11-16.json)
-
-历史模型记录： [STEP5](docs/benchmark-pi-step5-2026-11-14.md) · [DeepSeek V4.1 Flash](docs/benchmark-pi-dsv41-2026-11-14.md) · [旧 GLM 记录（非本版发布证据）](docs/benchmark-pi-glm53-2026-11-14.md)
+</details>
 
 ## 姐妹项目
 
