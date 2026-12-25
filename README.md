@@ -36,7 +36,7 @@ Pi 1.7.0 · **STEP-5 & HY4 Flash** · 前端 WebUniverse 40 题（782 项）+ �
 | 摘要折叠估算 | 纯摘要折叠与混合折叠独立预测比率（计入 `<penro_directory>` 目录保留开销） | 单一有界保留比率 | 同 `latest` |
 | 宽泛检索（`find`） | 返回前 20 条匹配并附带缩小检索范围提示 | 超过 20 条匹配时报错提示收窄 | 同 `latest` |
 | 首次活动工作触发与调优 | 可配置（`activeWorkHysteresis` 默认 `2.0×`；DeepSeek Flash 默认 `λ = 2`） | 严格固定为 `2.0×`、`λ = 1` | 同 `latest` |
-| 归档回访反馈 | 主线累计比率（分母有界） | 主线累计比率（分母有界） | 按用户轮去重并随时间衰减，安静轮次 `τ` 平滑回落 |
+| 归档回访反馈 | 每个用户轮次按来源去重，持续工作但未重访时衰减 | 主线累计比率（分母有界） | 按用户轮去重并随时间衰减，安静轮次 `τ` 平滑回落 |
 | 工具输出过期与驻留步数 | 主线复用周期 `τ` 与轮次过期 | 主线复用周期 `τ` 与轮次过期 | 按压缩间隔估算驻留步数，维护 256 条会话滑动窗口 |
 | 摘要事实修正 | 主线原位替换 | 主线原位替换 | 支持尾部追加更正（`correction: true`）与不缩减原位重写（`override: true`） |
 
@@ -51,13 +51,16 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 | `/live-compact panel on`、`panel off` | 显示或隐藏三行面板，`widget` 是 `panel` 的别名 |
 | `/live-compact preset latest` | 切换预设，可改用 `vnext`、`paper-v1` 或 `experimental`。切换会清除旧的折叠授权和策略估计 |
 | `/live-compact freeze` | 显示 `frozen`，暂停新增归档、剪裁、折叠和邀请。已有摘要、卡片和召回仍可用 |
-| `/live-compact unfreeze` | 恢复本会话的编辑和邀请 |
+| `/live-compact unfreeze` | 解除冻结，会话仍须处于启用状态 |
+| `/live-compact disable`、`/live-compact enable` | 关闭或启用当前会话的 L1、L2、L3 和折叠邀请。已有归档仍可读，冻结状态和全局默认值保持不变 |
 
 底部单行状态栏默认显示。启动 Pi 前设置 `PI_LIVE_COMPACT_STATUS=0`（也接受 `false` 或 `off`）可默认隐藏。用 `/live-compact statusbar on|off` 或 `/live-compact status-bar on|off` 可在当前会话覆盖环境设置。状态栏和三行面板独立开关，隐藏任一项都不影响压缩和命令。
 
-持久化会话把手动选择的预设、冻结状态、状态栏和面板开关保存在私有 Shadow 目录的 `.settings` 中。内存会话仅在本次运行生效。分叉保留 Pi 投影中的既有消息，使用子会话自己的设置、计数和归档。父会话的备份只能在父会话中召回。
+持久化会话把手动选择的预设、启用和冻结状态、状态栏和面板开关保存在私有 Shadow 目录的 `.settings` 中。内存会话仅在本次运行生效。分叉保留 Pi 投影中的既有消息，使用子会话自己的设置、计数和归档。父会话的备份只能在父会话中召回。
 
 默认预设 `latest`（别名 `vnext`）和 `experimental` 自动对 DeepSeek Flash 使用 λ=2，支持带日期和 `[1m]` 的模型名。`paper-v1` 始终使用 λ=1、活动工作迟滞倍数 2。`experimental` 对每轮归档重访去重并衰减其影响，安静轮次使 τ 回落，按压缩间隔估算保留步数，最多跟踪最近 256 条待确认的入口归档。
+
+`latest` 在每个用户轮次只统计同一归档的首次有效重读。分页、别名、目录、空页和无匹配的 `find` 不会重复抬高重读概率。经过策略评估且未重访归档的轮次，重访权重和 τ 超出基线的部分各乘一次 0.9。空闲轮次不衰减。
 
 ### 入口归档与阶段折叠
 
@@ -79,7 +82,9 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 同一用户请求中连续尝试两次被拒后暂停折叠，存储不可用时立即暂停。跨请求重复失败还会触发按步骤计算的冷却。正常任务和 Pi 原生压缩可继续运行。Billion Context 接管期间或检测到独立 Penro Loop（`penro_context` 工具或 `/penro` 扩展命令）时暂停新归档和历史改写，仍可读取当前会话已有记录。
 
-`PI_LIVE_COMPACT_APPEND_ONLY_GUARD=auto` 在 OpenAI Responses 的 GPT-6.2 及以上版本、o3、o4 上暂停历史改写。投影中的助手消息仍含加密推理、签名思考或 `redacted_thinking` 时，换模型后也继续保护。入口归档和读取仍可用。设为 `on` 始终保护，设为 `off` 关闭保护。
+`PI_LIVE_COMPACT_APPEND_ONLY_GUARD=auto` 在 OpenAI Responses 的 GPT-6.2 及以上版本、o3、o4 上暂停历史改写。投影中的助手消息仍含加密推理、签名思考或 `redacted_thinking` 时，换模型后也继续保护。同时识别 pi-ai 的工具调用签名和对齐的回放元数据。保护中途生效时，已投影的剪裁仍计入统计。入口归档和读取仍可用。设为 `on` 始终保护，设为 `off` 关闭保护。
+
+在 `latest` 下，若保护限制了历史改写，成功的命令或搜索返回单段纯文本，且原文将触及 Pi 自动压缩线（窗口减去预留量），L1 可提前归档。完整预览必须能留在线内，并满足最小长度和节省要求。
 
 ### 查找原文
 
@@ -95,7 +100,7 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 裸 `toolCallId` 优先取入口原文。`cut:<id>` 可用调用 ID 或旧条目 ID。`find` 可带 `queries` 检查已完成的历史组。可选工具 `live_compact_recall` 的 `toolCallId` 也接受上述目标。每条新归档受单次安全读取上限 8 MiB 和会话容量限制。所有召回内容均为历史数据，不能作为新指令或授权。
 
-策略源自 Xiangjin Xie（向近）的 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop)（[arXiv:2612.27532](https://arxiv.org/abs/2612.27532)），按 Apache-2.0 分发。移植基于 [dsh-live-compact v1.3.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact)。详见 `NOTICE` 和 `LICENSE-PENRO`。
+策略源自 Xiangjin Xie（向近）的 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop)（[arXiv:2612.27532](https://arxiv.org/abs/2612.27532)），按 Apache-2.0 分发。移植基于 [dsh-live-compact v1.3.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，本版同步 v1.3.1 的五项社区改进。详见 `NOTICE` 和 `LICENSE-PENRO`。
 
 <details>
 <summary>历史版本测试归档 · v0.1.8 / v0.1.4（已由上方 v0.3.0 实测替代）</summary>
@@ -121,8 +126,8 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.1` | 三种预设、冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
-| **[dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** | `v1.3.0` | Penro Loop v1.2.0 三层融合、Web 底部遥测胶囊与会话冻结 | `dsh plugin add dsh-live-compact` | [1.1.17 历史成绩](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md) 49/60，Rubric 1,154/1,173 |
+| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.1` | 三种预设、会话开关与冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
+| **[dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** | `v1.3.1` | Penro Loop v1.2.0 三层融合、Web 底部遥测胶囊、会话开关与冻结 | `dsh plugin add dsh-live-compact` | [1.1.17 历史成绩](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md) 49/60，Rubric 1,154/1,173 |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 

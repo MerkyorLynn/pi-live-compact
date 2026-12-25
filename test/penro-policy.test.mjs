@@ -145,3 +145,33 @@ test("a surface delta moves the step baseline without observing a synthetic step
   p.decide(history, 40000);
   assert.deepEqual(p.est.deltas, [...deltas, 300]);
 });
+
+test("#156 latest ages only excess tau and miss weight once per quiet working turn", () => {
+  for (const preset of ["latest", "vnext", "paper-v1"]) {
+    const policy = new PolicyController({ preset, usableWindow: 200000, rates, lambda: 2 });
+    const est = policy.est;
+    policy.onOffloadOutcome(true);
+    const prior = policy.getOffloadPrior();
+    est.doneCompactions = 2;
+    policy.decide([], 1000);
+    policy.onReuseObserved(policy.getReuseTau(), true);
+    const boosted = est.getTau();
+    assert.ok(boosted > est.baseTau);
+    policy.onUserTurn(); // A turn with a miss is not quiet.
+    policy.onUserTurn(); // Idle.
+    assert.equal(est.archiveMisses, 1);
+    assert.equal(est.getTau(), boosted);
+    const factor = preset === "paper-v1" ? 1 : 0.9;
+    for (let turn = 1; turn <= 5; turn++) {
+      policy.decide([], 1000);
+      policy.decide([], 1100);
+      policy.onUserTurn();
+      const weight = factor ** turn;
+      assert.ok(Math.abs(est.archiveMisses - weight) < 1e-10);
+      assert.ok(Math.abs(est.getTau() - (est.baseTau + (boosted - est.baseTau) * weight)) < 1e-10);
+      assert.equal(est.doneCompactions, 2);
+      assert.equal(policy.getOffloadPrior(), prior);
+    }
+    assert.ok(policy.decide(history, 199000).urgent);
+  }
+});

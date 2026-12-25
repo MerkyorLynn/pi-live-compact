@@ -896,3 +896,287 @@ test("fork fallback checks previousSessionFile and refuses an ambiguous reused I
   assert.ok((await f.execute({ toolCallId: "ingress:parent" }, "legacy", "live_compact_recall")).details.error);
   assert.equal([...shadowRecords("test", f.shadow)].length, 1);
 });
+
+test("#168 recognizes Pi signatures and correctly bound replay without scanning arbitrary text or data", () => {
+  const check = (block, other = {}) => appendOnlyReason("auto", {}, [{ role: "assistant", content: [block], ...other }]);
+  const signed = { ...call("a"), thoughtSignature: "opaque" };
+  for (const block of [signed, { type: "thinking", redacted: true }, { type: "thinking", data: "opaque" },
+    { type: "reasoning", thoughtSignature: "opaque" }, { type: "reasoning", encryptedContent: "opaque" }]) {
+    assert.equal(check(block), "protected-replay");
+    assert.equal(check(block, { role: "toolResult" }), undefined);
+    assert.equal(check(block, { role: "user" }), undefined);
+  }
+  assert.equal(check(call("a"), { reasoning_details: [{ type: "reasoning.encrypted", data: "fixture" }] }), "protected-replay");
+  assert.equal(check(call("a"), { reasoning_opaque: "opaque" }), "protected-replay");
+  assert.equal(check({ type: "text", textSignature: "opaque" }, { api: "google-vertex" }), "protected-replay");
+  assert.equal(check({ type: "reasoning", reasoning_details: [{ signature: "fixture" }] }), "protected-replay");
+  assert.equal(check(call("a"), { reasoning_details: [{ type: "reasoning.text", text: "plain" }] }), undefined);
+  for (const block of [{ type: "text", text: JSON.stringify(signed), textSignature: "id" },
+    { type: "image", data: "ignored" }, { type: "thinking", thinking: "plain", thinkingSignature: " " },
+    { ...call("a"), arguments: signed }]) assert.equal(check(block), undefined);
+  const source = { kind: "model", provider: "fixture", model: "test", replayState: {
+    response: { kind: "pi-ai", version: 2, api: "openai-responses", provider: "fixture", model: "test" },
+    blocks: [{ type: "reasoning", thinkingSignature: "opaque" }],
+  } };
+  const block = { type: "reasoning", text: "ordinary" };
+  assert.equal(check(block, { source }), "protected-replay");
+  assert.equal(check({ type: "text" }, { source }), undefined);
+  assert.equal(check(block, { source: { ...source, provider: "other" } }), undefined);
+  source.replayState.response.api = "openai-completions";
+  assert.equal(check(block, { source }), undefined);
+});
+
+test("#168 a late guard or stop retains only the cut that Pi actually committed", async t => {
+  const f = setup(t);
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  history(f, 2);
+  f.round("tail");
+  const { entries } = f.boundary("tail");
+  assert.equal(entries.length, 2);
+  f.apply(entries.slice(0, 1));
+  f.entries.find(e => e.sourceEntry.id === entries[0].targetId).messages.push({
+    role: "assistant", content: text("Trailing projection note"),
+  });
+  const signed = { ...call("late"), thoughtSignature: "private-fixture" };
+  f.assistant("late", [signed]);
+  f.result("late", text("ok"));
+  assert.equal(f.boundary("late", { outcome: "aborted" }), undefined);
+  assert.match(await f.command("status"), /L2 cuts 1/);
+  assert.equal(f.boundary("late"), undefined);
+  assert.equal(f.notice(), undefined);
+  await assert.rejects(f.execute(fold()), /Append-only/);
+  assert.match(await f.command("status"), /L2 cuts 1/);
+  const log = readFileSync(f.log, "utf8");
+  assert.equal(log.match(/"event":"local_prune"/g).length, 1);
+  assert.match(log, /"event":"edit_not_applied"/);
+  assert.doesNotMatch(log, /private-fixture/);
+});
+
+test("#155 latest counts archive bodies once across aliases, pages, find and both recall tools", async t => {
+  const f = setup(t, { RECALL: "1" });
+  history(f, 2);
+  assert.ok(f.notice());
+  const { queued: [target] } = await submit(f, fold().changes);
+  const read = (target, extra = {}) => f.execute({ action: "read", target, ...extra });
+  const legacy = toolCallId => f.execute({ toolCallId }, "old", "live_compact_recall");
+  await read("fold:index");
+  await read(target + ":catalog#L1");
+  await legacy(target + ":catalog");
+  await read(target, { offset: 999999 });
+  assert.deepEqual((await f.execute({ action: "find", target, query: "absent" })).details.hits, []);
+  assert.match(await f.command("status"), /τ=10\.0 .*miss=0/);
+  const page = await read(target + "#L1-L4");
+  assert.ok(!("source" in page.details));
+  const once = await f.command("status");
+  assert.match(once, /miss=1/);
+  await read(target, { offset: 4, limit: 1 });
+  await legacy(target + "#L2");
+  assert.ok((await f.execute({ action: "find", target, query: "numbered" })).details.hits.length);
+  assert.equal(await f.command("status"), once);
+  f.hooks.before_agent_start({}, f.ctx);
+  await read(target);
+  assert.match(await f.command("status"), /miss=2/);
+
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  f.round("tail");
+  assert.ok(f.boundary("tail").entries.length);
+  await read("cut:resitem1");
+  await legacy("item1#L2");
+  await read("cut:item1#L3");
+  assert.match(await f.command("status"), /miss=3/);
+});
+
+test("#155 an empty search or page leaves the ingress trial open and aliases settle it just once", async t => {
+  const f = setup(t, { RECALL: "1" });
+  const id = "item|pair";
+  assert.ok(f.hooks.tool_result(event(id), f.ctx));
+  await f.execute({ action: "find", target: id, query: "missing" });
+  await f.execute({ toolCallId: id + "#L99999" }, "old", "live_compact_recall");
+  assert.match(await f.command("status"), /offload_q=0\.1000 .*miss=0 .*reread=0/);
+  await f.execute({ action: "find", target: id, query: "numbered" });
+  await f.execute({ toolCallId: id + "#L1" }, "old", "live_compact_recall");
+  await f.execute({ action: "read", target: "ingress:" + id + "#L2" });
+  assert.match(await f.command("status"), /offload_q=0\.1818 .*miss=0 .*reread=1/);
+});
+
+test("#155 the latest source set saturates, while paper and experimental retain their baselines", () => {
+  const c = new PenroSessionController(settings({}), () => {}).configure({});
+  for (let i = 0; i <= 256; i++) c.recordRecall("fold:" + i, "source-" + i);
+  c.recordRecall("fold:0", "source-0");
+  assert.equal(c.stats.miss, 256);
+  for (const [preset, count] of [["paper-v1", 2], ["experimental", 1], ["latest", 1]]) {
+    c.setPreset(preset);
+    c.configure({});
+    c.recordRecall("fold:0", "source-0");
+    c.recordRecall("fold:0", "source-0");
+    assert.equal(c.policy.est.archiveMisses, count);
+  }
+});
+
+const buildOutput = "build ready ok\n".repeat(1200);
+function nearPressure(t, env) {
+  const f = setup(t, env);
+  f.ctx.model = { id: "o3", provider: "fixture", api: "openai-responses", contextWindow: 1000000,
+    cost: { input: 1, cacheRead: 1, output: 1 } };
+  f.ctx.settings = { compaction: { reserveTokens: 10000, modelOverrides: { "fixture/o3": { reserveTokens: 20000 } } } };
+  f.usage = { tokens: 977000, contextWindow: 1000000 };
+  f.ctx.getContextUsage = () => f.usage;
+  f.send = (extra = {}, id = "build") => f.hooks.tool_result(event(id, buildOutput, extra), f.ctx);
+  return f;
+}
+
+test("#164 guarded pressure offloads only new output and leaves the signed prefix intact", async t => {
+  const f = nearPressure(t);
+  history(f, 5);
+  f.round("tail");
+  const before = structuredClone(f.entries);
+  assert.equal(f.notice(), undefined);
+  const result = f.send();
+  assert.match(textOf(result.content), /shadow:ingress:build/);
+  assert.ok(f.usage.tokens + estimateTokens(buildOutput) > 980000);
+  assert.ok(f.usage.tokens + estimateTokens(textOf(result.content)) < 980000);
+  assert.match(readFileSync(f.log, "utf8"), /append-only-pressure/);
+  const page = await f.execute({ action: "read", target: "ingress:build" });
+  assert.ok(textOf(page.content).endsWith(buildOutput));
+  assert.match(await f.command("status"), /offload_q=0\.1818 .*miss=0 .*reread=1/);
+  assert.equal(f.boundary("tail"), undefined);
+  assert.deepEqual(f.entries, before);
+  assert.equal(f.send(), undefined);
+  assert.match(await f.command("status"), /L1 offload 1/);
+});
+
+test("#164 the full preview must fit on the same auto-compacting route with fresh usage", t => {
+  const f = nearPressure(t);
+  f.notice();
+  for (const tokens of [955000, 979900, 985000, null, -1]) {
+    f.usage.tokens = tokens;
+    assert.equal(f.send(), undefined, "usage=" + tokens);
+  }
+  f.usage.tokens = 977000;
+  const config = f.ctx.settings.compaction;
+  config.enabled = false;
+  assert.equal(f.send(), undefined);
+  config.enabled = true;
+  f.ctx.model.contextWindow = 2000000;
+  assert.equal(f.send(), undefined);
+  f.ctx.model.contextWindow = 1000000;
+  f.ctx.model.api = "azure-openai-responses";
+  assert.equal(f.send(), undefined, "stale request on a different guarded route");
+  f.ctx.model.api = "openai-completions";
+  assert.equal(f.send(), undefined);
+  f.notice();
+  assert.equal(f.send(), undefined);
+  // Prepared replay can be present only in the request.
+  const signed = { role: "assistant", content: [{ type: "thinking", thinkingSignature: "opaque" }] };
+  assert.equal(f.hooks.context({ messages: [signed] }, f.ctx), undefined);
+  assert.ok(f.send({ toolName: "grep" }));
+});
+
+test("#164 guarded ingress respects presets, limits and successful top-level text requirements", async t => {
+  const f = nearPressure(t);
+  f.notice();
+  for (const extra of [{ isError: true }, { details: { timedOut: true } }, { details: { exitCode: 1 } },
+    { toolName: "read" }, { toolName: "write" }, { toolName: "custom" }, { parentToolCallId: "outer" },
+    { structuredContent: {} }, { content: [...text(buildOutput), ...text("second")] },
+    { content: [...text(buildOutput), { type: "image" }] }]) assert.equal(f.send(extra), undefined);
+  for (const preset of ["experimental", "paper-v1"]) {
+    await f.command("preset " + preset);
+    assert.equal(f.send(), undefined);
+  }
+  await f.command("preset latest");
+  assert.ok(f.send({ toolName: "find" }));
+});
+
+for (const env of [{ INGRESS_MIN_TOKENS: "4500" }, { APPEND_ONLY_GUARD: "off" }]) {
+  test("#164 honors " + Object.keys(env)[0], t => {
+    const f = nearPressure(t, env);
+    f.notice();
+    assert.equal(f.send(), undefined);
+    assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+  });
+}
+
+test("#161 disable survives reload, preserves archives and independently gates all three layers", async t => {
+  const f = setup(t, { STATUS: "0", SETTLE_SWEEP: "1" });
+  const { status, widgets } = observeUi(f);
+  assert.ok(f.hooks.tool_result(event("keep"), f.ctx));
+  history(f, 4);
+  f.round("tail");
+  assert.match(f.notice(), /live_compact_notice/);
+  await f.command("panel on");
+  await f.command("disable");
+  await f.command("freeze");
+  await f.command("unfreeze");
+  assert.match(await f.command("help"), /disable \| enable[\s\S]*session disabled .*freeze off[\s\S]*statusbar off$/);
+  const reload = () => {
+    f.hooks.session_shutdown({}, f.ctx);
+    f.hooks.session_start({ reason: "resume" }, f.ctx);
+  };
+  reload();
+  assert.match(widgets.at(-1)[0], /disabled/);
+  assert.equal(loadPreferences("test", f.shadow).enabled, false);
+  assert.equal(f.notice(), undefined);
+  assert.equal(f.hooks.tool_result(event("skip"), f.ctx), undefined);
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(f.hooks.agent_before_settle({ context: { contextEntries: f.entries }, entries: [] }, f.ctx), undefined);
+  assert.ok((await f.execute({ action: "read", target: "ingress:keep" })).details.bytes);
+  await assert.rejects(f.execute(fold()), /disabled/);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 1);
+  f.ctx.sessionManager.getSessionId = () => "independent";
+  assert.match(await f.command("status"), /session enabled/);
+  assert.ok(f.hooks.tool_result(event("other"), f.ctx));
+  f.ctx.sessionManager.getSessionId = () => "test";
+  assert.match(await f.command("status"), /session disabled/);
+  await f.command("freeze");
+  await f.command("enable");
+  reload();
+  assert.match(await f.command("status"), /session enabled .*freeze on/);
+  assert.equal(f.notice(), undefined);
+  await f.command("unfreeze");
+  assert.ok(f.hooks.tool_result(event("again"), f.ctx));
+  assert.match(f.notice(), /live_compact_notice/);
+  assert.ok(f.boundary("tail").entries.length);
+  assert.deepEqual(status, []);
+});
+
+test("#161 disable cancels a queued fold without changing its archive or resurrecting its grant", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  assert.ok(f.notice());
+  f.assistant("tool", [call("tool", toolName)]);
+  const response = await f.execute(fold(), "tool");
+  f.result("tool", response.content, toolName);
+  await f.command("disable");
+  await f.command("enable");
+  assert.equal(f.boundary("tool"), undefined);
+  assert.ok((await f.execute({ action: "read", target: response.details.queued[0] })).details.bytes);
+  assert.ok(f.notice());
+  assert.ok((await submit(f, fold().changes, "fresh")).drafts.length);
+});
+
+test("#168 a request-only signature revokes a grant, blocks L2 and clears on a fresh request", async t => {
+  const f = setup(t);
+  history(f, 5);
+  f.round("tail");
+  assert.ok(f.notice());
+  const signed = { role: "assistant", content: [{ ...call("tool"), thoughtSignature: "request-only" }] };
+  assert.equal(f.hooks.context({ messages: [signed] }, f.ctx), undefined);
+  assert.equal(f.boundary("tail"), undefined);
+  await assert.rejects(f.execute(fold()), /Append-only/);
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+  assert.ok(f.notice());
+  assert.ok(f.boundary("tail").entries.length);
+});
+
+test("#161 disabled classic sessions skip L2 and memory-only controls end with the session", async t => {
+  const f = setup(t, { INGRESS_OFFLOAD: "0", STAGE_FOLD: "0" });
+  f.ctx.sessionManager.isPersisted = () => false;
+  history(f, 4);
+  f.round("tail");
+  assert.match(await f.command("disable"), /disabled .*memory only/);
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(loadPreferences("test", f.shadow), undefined);
+  f.hooks.session_start({}, f.ctx);
+  assert.match(await f.command("status"), /session enabled/);
+  assert.ok(f.boundary("tail").entries.length);
+});

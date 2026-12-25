@@ -9,6 +9,20 @@ export function reserveTokens(model, settings) {
   return validReserve(override) ? override : validReserve(config?.reserveTokens) ? config.reserveTokens : 16384;
 }
 
+// Pi checks the projected token count against window minus the active reserve.
+// Never substitute a stale usage reading or the policy's fallback window.
+export function compactionRoom(model, settings, usage) {
+  const config = settings?.compaction;
+  const override = config?.modelOverrides?.[model?.provider + "/" + model?.id];
+  const window = usage?.contextWindow;
+  if (!model?.id || (config?.enabled ?? true) !== true ||
+      !Number.isSafeInteger(window) || window <= 0 ||
+      (model.contextWindow != null && model.contextWindow !== window) ||
+      !Number.isSafeInteger(usage.tokens) || usage.tokens < 0 ||
+      [config?.reserveTokens, override?.reserveTokens].some(v => v !== undefined && !validReserve(v))) return 0;
+  return Math.max(0, window - reserveTokens(model, settings) - usage.tokens);
+}
+
 const blocks = message => Array.isArray(message.content) ? message.content : [];
 
 export function deferStaleThreshold(event, receipts) {

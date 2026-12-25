@@ -11,7 +11,7 @@ const showStatusbar = state => state.statusbar ?? state.penro.settings.statusbar
 function lines(state, compact = false) {
   const { stats, settings, policy, window, latest, grant } = state.penro;
   const mode = !settings.ingressOffload && !settings.stageFold ? "classic" : settings.localCut ? "hybrid" : "penro";
-  const badge = state.owner ? "standby" : state.frozen ? "frozen" : grant ? "notice" : mode;
+  const badge = state.owner ? "standby" : state.enabled === false ? "disabled" : state.frozen ? "frozen" : grant ? "notice" : mode;
   const title = "Live Compact [" + mode + "/" + settings.preset + "]" + (badge === mode ? "" : " " + badge);
   const cache = stats.input ? Math.round(100 * stats.cached / stats.input) + "%" : "—";
   if (compact) return [
@@ -43,7 +43,7 @@ export function refreshUi(ctx, state) {
 }
 
 export function registerControls(pi, access) {
-  const usage = "/live-compact status | help | statusbar on|off | status-bar on|off | panel on|off | widget on|off | preset latest|paper-v1|experimental | freeze | unfreeze";
+  const usage = "/live-compact status | help | statusbar on|off | status-bar on|off | panel on|off | widget on|off | preset latest|paper-v1|experimental | freeze | unfreeze | disable | enable";
   pi.registerCommand?.(key, {
     description: usage,
     async handler(args, ctx) {
@@ -52,10 +52,12 @@ export function registerControls(pi, access) {
       const value = cmd.split(" ")[1];
       const visible = !state.owner && showStatusbar(state);
       const visibility = "statusbar " + (visible ? "on" : "off");
-      let message = usage + "\n" + visibility;
+      const controls = "session " + (state.enabled === false ? "disabled" : "enabled") +
+        " · freeze " + (state.frozen ? "on" : "off");
+      let message = [usage, controls, visibility].join("\n");
       let save = false;
       if (state.owner) message = "Live Compact standby (" + state.owner + ") · " + visibility + (cmd === "help" ? "\n" + usage : "");
-      else if (!cmd || cmd === "status") message = [...lines(state), visibility].join("\n");
+      else if (!cmd || cmd === "status") message = [...lines(state), controls, visibility].join("\n");
       else if (/^status-?bar (on|off)$/.test(cmd)) {
         state.statusbar = value === "on";
         if (visible && !state.statusbar) ctx.ui?.setStatus?.(key, undefined);
@@ -66,17 +68,25 @@ export function registerControls(pi, access) {
         if (!state.panel) ctx.ui?.setWidget?.(key, undefined);
         message = "Live Compact panel " + value;
         save = true;
-      } else if (/^preset (latest|paper-v1|experimental|vnext)$/.test(cmd) || /^(freeze|unfreeze)$/.test(cmd)) {
+      } else if (/^preset (latest|paper-v1|experimental|vnext)$/.test(cmd) || /^(freeze|unfreeze|disable|enable)$/.test(cmd)) {
         if (value) {
           state.preset = resolvePreset(value);
           state.penro.setPreset(state.preset);
           access(ctx);
           message = "Live Compact preset " + state.preset;
         } else {
-          state.frozen = cmd === "freeze";
+          if (cmd === "disable" || cmd === "enable") {
+            state.enabled = cmd === "enable";
+            message = "Live Compact " + (state.enabled ? "enabled" : "disabled") +
+              (state.frozen ? " (frozen)" : "");
+          } else {
+            state.frozen = cmd === "freeze";
+            message = "Live Compact " + (state.frozen ? "frozen" : "unfrozen");
+          }
           state.penro.invalidate();
+          state.penro.prepared = undefined;
+          state.penro.lastRead.clear();
           state.pending = [];
-          message = "Live Compact " + (state.frozen ? "frozen" : "unfrozen");
         }
         save = true;
       }

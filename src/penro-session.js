@@ -2,7 +2,7 @@
 // Apache-2.0 portions by Xiangjin Xie. See NOTICE and LICENSE-PENRO.
 import { basename } from "node:path";
 import { failedCalls, readTargets } from "./penro-read-targets.js";
-import { reserveTokens } from "./pi-compaction.js";
+import { compactionRoom, reserveTokens } from "./pi-compaction.js";
 import { resolvePreset } from "./penro-presets.js";
 import { verifyFold } from "./shadow.mjs";
 import { inventoryContext, PolicyController, resolveModelConservatism, resolvePriceRates, resolvePricingCliff } from "./penro-policy.js";
@@ -15,6 +15,7 @@ export class PenroSessionController {
   steps = 0;
   pending = new Map();
   resolved = new Map();
+  recalledThisTurn = new Set();
   receipts = new Set();
   stats = { peak: 0, saved: 0, input: 0, cached: 0, cuts: 0, folds: 0, native: 0, offloads: 0, miss: 0, reread: 0 };
   lastRead = new Map();
@@ -38,6 +39,7 @@ export class PenroSessionController {
     this.resolved.clear();
     this.receipts.clear();
     this.lastRead.clear();
+    this.recalledThisTurn.clear();
   }
 
   configure(ctx, piSettings = ctx.settings) {
@@ -45,11 +47,12 @@ export class PenroSessionController {
     const usage = ctx.getContextUsage?.();
     const window = usage?.contextWindow || contextWindow || 200000;
     this.window = window;
+    this.room = compactionRoom(ctx.model, piSettings, usage);
     const reserve = reserveTokens(ctx.model, piSettings);
     const route = JSON.stringify([provider, api, id, window, reserve]);
     if (route !== this.route) this.invalidate();
     this.route = route;
-    if (Number.isFinite(usage?.tokens)) this.latest = usage.tokens;
+    if (Number.isSafeInteger(usage?.tokens) && usage.tokens >= 0) this.latest = usage.tokens;
     this.stats.peak = Math.max(this.stats.peak, this.latest);
     this.rates = resolvePriceRates(id, undefined, cost);
     const { preset, foldConservatism, activeWorkHysteresis } = this.settings;
@@ -93,16 +96,19 @@ export class PenroSessionController {
   }
 
   onUserTurn() {
+    this.prepared = undefined;
     this.invalidate();
     this.strikes = 0;
     this.paused = false;
     this.lastRead.clear();
+    this.recalledThisTurn.clear();
     this.reviewSummary = true;
     this.expireOffloads(true);
     this.policy?.onUserTurn();
   }
 
   onNativeCompacted() {
+    this.prepared = undefined;
     this.stats.native++;
     this.receipts.clear();
     this.invalidate();
@@ -136,6 +142,11 @@ export class PenroSessionController {
     }
   }
 
+  recordRecall(target, source) {
+    // The research presets retain their original per-read / per-turn semantics.
+    this.reread(this.settings.preset === "latest" ? source : target);
+  }
+
   reread(target) {
     if (!this.policy || !target || target === "fold:index" || this.resolved.has(target)) return;
     const trial = this.pending.get(target);
@@ -144,9 +155,16 @@ export class PenroSessionController {
       this.stats.reread++;
       if (this.settings.preset === "experimental") this.policy.registerReread(trial.registeredAt);
       else this.policy.onOffloadOutcome(true);
-    } else if (!target.startsWith("ingress:") && this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false) {
-      this.stats.miss++;
+      return;
     }
+    if (target.startsWith("ingress:")) return;
+    if (this.settings.preset === "latest") {
+      if (target === "catalog" || target.startsWith("catalog/")) return;
+      // Saturate instead of evicting a source that a later page could count again.
+      if (this.recalledThisTurn.has(target) || this.recalledThisTurn.size >= 256) return;
+      this.recalledThisTurn.add(target);
+    }
+    if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false) this.stats.miss++;
   }
 
   recordUsage(message) {
@@ -191,12 +209,19 @@ export class PenroSessionController {
     const proposed = this.proposed;
     if (!proposed) return;
     this.proposed = undefined;
-    const visible = new Map(items.map(item => [item.sourceId, textOf(item.message.content)]));
     if (proposed.cuts) {
-      const applied = proposed.cuts.filter(cut => visible.get(cut.targetId) === cut.cardText);
+      // One source can project multiple messages. A trailing note must not hide a committed card.
+      const expected = new Map(proposed.cuts.map(cut => [cut.targetId, cut.cardText]));
+      const confirmed = new Set();
+      for (const { sourceId, message } of items) {
+        if (message.role === "toolResult" && expected.has(sourceId) &&
+            textOf(message.content) === expected.get(sourceId)) confirmed.add(sourceId);
+      }
+      const applied = proposed.cuts.filter(cut => confirmed.has(cut.targetId));
       if (applied.length) this.onLocalPrune(applied, items);
       return;
     }
+    const visible = new Map(items.map(item => [item.sourceId, textOf(item.message.content)]));
     let appliedCount = 0, saved = 0;
     for (const plan of proposed.plans) {
       const [first, ...rest] = plan.ids;

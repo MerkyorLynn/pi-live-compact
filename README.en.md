@@ -32,9 +32,17 @@ PI_LIVE_COMPACT_STATUS=0 pi
 | `/live-compact panel on\|off` | Show or hide the three-line panel. `widget` is an alias for `panel`. |
 | `/live-compact preset latest` | Select the default preset. Other choices are `paper-v1` and `experimental`. |
 | `/live-compact freeze` | Pause new offloads, cuts and folds. Archived results remain readable. |
-| `/live-compact unfreeze` | Resume processing. |
+| `/live-compact unfreeze` | Clear the freeze. The session must also be enabled. |
+| `/live-compact disable` | Stop offloads, cuts, folds and notices for this session. Existing archives stay readable. |
+| `/live-compact enable` | Resume the configured layers unless still frozen. Global defaults stay unchanged. |
 
-Persisted sessions remember explicit status bar and panel choices alongside the preset and freeze state in the private shadow directory. In-memory sessions keep these choices until the session ends. Forks have independent settings and archives.
+Persisted sessions remember explicit status bar and panel choices alongside the preset, enablement and freeze state in the private shadow directory. In-memory sessions keep these choices until the session ends. Forks have independent settings and archives.
+
+## Replay and archive feedback
+
+Signed or redacted Pi replay blocks protect earlier messages from edits. Cuts already confirmed by Pi still count if the guard activates later. With `latest`, a successful command or search can be archived before it reaches Pi’s automatic compaction threshold if the full preview fits and saves enough space.
+
+`latest` counts each archive source once per user turn. Pages, aliases, catalogs and empty searches add no extra feedback. After an evaluated turn without an archive miss, the miss weight and excess reuse horizon each fall by 10%. Idle turns have no effect.
 
 ## Fold a range
 

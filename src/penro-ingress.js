@@ -2,10 +2,11 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for Pi Live Compact from DSH Live Compact.
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
+import { sessionPaused } from "./penro-route.js";
 import { validArchiveId } from "./penro-ids.js";
 import { rememberOriginal } from "./shadow.mjs";
 import { estimateTokens, safeSliceStart, safeSliceEnd } from "./plan.mjs";
-import { POLICY_PRIORS, computeBashIngressThreshold, shouldOffloadMeasuredIngress } from "./penro-policy.js";
+import { POLICY_PRIORS, computeBashIngressThreshold, measuredPreviewFloorBase, shouldOffloadMeasuredIngress } from "./penro-policy.js";
 
 const excluded = new Set([
   "live_compact_context", "live_compact_recall", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
@@ -75,9 +76,18 @@ function excerpt(lines) {
   return parts.join("\n");
 }
 
-export function offload(event, ctx, state, controller, settings) {
+const pressureTools = new Set(["bash", "powershell", "grep", "find", "ls", "glob", "fs_search"]);
+
+function pressureCandidate({ toolName, content, isError, details }) {
+  // Pi sets isError for failed built-ins. Honor explicit failures from adapters too.
+  return pressureTools.has(toolName) && content.length === 1 && isError === false &&
+    !details?.timedOut && !details?.aborted && !details?.error &&
+    (details?.exitCode ?? details?.exit_code ?? 0) === 0;
+}
+
+export function offload(event, ctx, state, controller, settings, guarded) {
   const { toolName: name, toolCallId: callId, content, details, isError, input } = event;
-  if (!settings.ingressOffload || !state.releaseShadow || !validArchiveId("ingress", callId) ||
+  if (sessionPaused(state) || !settings.ingressOffload || !state.releaseShadow || !validArchiveId("ingress", callId) ||
       event.parentToolCallId || event.structuredContent !== undefined || excluded.has(name) ||
       (name === "str_replace_editor" && input?.command !== "view") ||
       !Array.isArray(content) || !content.length ||
@@ -98,9 +108,16 @@ export function offload(event, ctx, state, controller, settings) {
   const dynamicThreshold = isError ? Math.max(POLICY_PRIORS.ERROR_INGRESS_FLOOR_TOKENS, base) : base;
   const threshold = settings.ingressMinTokens > 0 ? Math.max(dynamicThreshold, settings.ingressMinTokens) : dynamicThreshold;
   const large = text.length > 200000;
-  if (!large && Buffer.byteLength(text) * 2 < threshold) return;
+  // Pi estimates plain text tool results as ceil(chars / 4). The current
+  // usage excludes this result, so compare the two possible appends once.
+  const pressure = !large && controller.settings.preset === "latest" && controller.room > 0 &&
+    Math.ceil(text.length / 4) >= controller.room && pressureCandidate(event);
+  const floor = pressure
+    ? Math.min(threshold, Math.max(settings.ingressMinTokens, 2 * POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS))
+    : threshold;
+  if (!large && Buffer.byteLength(text) * 2 < floor) return;
   const total = estimateTokens(text);
-  if (!large && total <= threshold) return;
+  if (!large && total <= floor) return;
   const lines = text.split("\n");
   const body = (!isError && structured(text, lines)) || excerpt(lines);
   const target = "ingress:" + callId;
@@ -108,27 +125,19 @@ export function offload(event, ctx, state, controller, settings) {
   const cost = estimateTokens(preview);
   const bodyTokens = estimateTokens(body);
   if (cost >= total) return;
-  if (
-    !large && !read &&
-    !shouldOffloadMeasuredIngress(
-      controller.rates,
-      cw,
-      controller.latest,
-      policy.getCarrySteps(),
-      total,
-      cost,
-      policy.getOffloadPrior(),
-      readCap,
-      bodyTokens,
-    )
-  )
-    return;
+  const priced = large || read || (total > threshold && shouldOffloadMeasuredIngress(
+    controller.rates, cw, controller.latest, policy.getCarrySteps(), total, cost,
+    policy.getOffloadPrior(), readCap, bodyTokens,
+  ));
+  if (!priced && (!pressure || Math.ceil(preview.length / 4) >= controller.room ||
+      total < 2 * measuredPreviewFloorBase(cost, bodyTokens) || !guarded?.())) return;
   const backup = rememberOriginal({
     targetId: target, toolCallId: target, toolName: name, text, archiveKind: "ingress",
     fullOutputPath: details?.fullOutputPath,
   }, state.sessionId, state.shadowPath);
   if (backup.status !== "stored") return;
   controller.recordOffload(target, total - cost, backup.path);
-  controller.log({ event: "ingress", target, savedTokens: total - cost });
+  controller.log({ event: "ingress", target, savedTokens: total - cost,
+    ...(!priced ? { reason: "append-only-pressure" } : {}) });
   return { content: [{ type: "text", text: preview.toWellFormed() }], details, isError };
 }

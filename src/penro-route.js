@@ -22,13 +22,48 @@ export function settings(env = process.env) {
   };
 }
 
+export const sessionPaused = state => state.enabled === false || state.frozen;
+
+const present = value => typeof value === "string" && value.trim().length > 0;
+const responsesApi = api => /(?:^|-)responses$/i.test(api ?? "");
+
+function protectedDetails(value) {
+  const details = value.reasoning_details ?? value.reasoningDetails;
+  return present(value.reasoning_opaque) || (Array.isArray(details) && details.some(item => item &&
+    [item.data, item.signature, item.encrypted_content, item.encryptedContent,
+      item.thinkingSignature, item.thoughtSignature].some(present)));
+}
+
+function signedBlock(block) {
+  if (!block) return false;
+  if (block.type === "redacted_thinking") return true;
+  // Pi can bind a thought signature to the subsequent tool call or text block.
+  if (present(block.thoughtSignature) || protectedDetails(block)) return true;
+  return ["thinking", "reasoning", "reasoning.encrypted"].includes(block.type) && (block.redacted === true ||
+    [block.signature, block.thinkingSignature, block.encrypted_content, block.encryptedContent,
+      block.data].some(present));
+}
+
+// Some adapters carry pi-ai v2 replay metadata outside the visible blocks.
+// Trust it only when the recorded model and every block match the envelope.
+function protectedReplay({ source, content }) {
+  const replay = source?.replayState, response = replay?.response;
+  return source?.kind === "model" && response?.kind === "pi-ai" && response.version === 2 &&
+    (response.api === "anthropic-messages" || responsesApi(response.api)) &&
+    present(source.provider) && present(source.model) && response.provider === source.provider &&
+    response.model === source.model && Array.isArray(replay.blocks) && replay.blocks.length === content.length &&
+    replay.blocks.every((b, i) => b && b.type === content[i]?.type) &&
+    replay.blocks.some(b => b.type === "reasoning" && signedBlock(b));
+}
+
 function protectedMessage(message) {
-  if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
-  return message.content.some(block =>
-    block?.type === "redacted_thinking" ||
-    (["reasoning", "thinking"].includes(block?.type) &&
-      [block.signature, block.thinkingSignature, block.encrypted_content, block.encryptedContent]
-        .some(value => typeof value === "string" && value.trim())));
+  if (message?.role !== "assistant") return false;
+  if (protectedDetails(message)) return true;
+  if (!Array.isArray(message.content)) return false;
+  // Google stores a thought signature here. Other APIs use textSignature for ordinary IDs.
+  const google = message.api === "google-generative-ai" || message.api === "google-vertex";
+  return message.content.some(block => signedBlock(block) ||
+    (google && block?.type === "text" && present(block.textSignature))) || protectedReplay(message);
 }
 
 export function appendOnlyReason(mode, model, messages) {
@@ -38,6 +73,6 @@ export function appendOnlyReason(mode, model, messages) {
   const name = String(model?.id ?? "").split("/").at(-1);
   const match = /^gpt-(\d+)(?:\.(\d+))?/i.exec(name);
   if (/^(?:o3|o4)\b/i.test(name) || (match && (+match[1] > 6 || (+match[1] === 6 && +match[2] >= 2)))) {
-    if (/(?:^|-)responses$/i.test(model?.api ?? "")) return "responses";
+    if (responsesApi(model?.api)) return "responses";
   }
 }

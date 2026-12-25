@@ -122,7 +122,7 @@ function renderArchive(record, catalog) {
   return { ...record, text, lines: text.split("\n").length };
 }
 
-function readTarget(args, sessionId, root) {
+function readTarget(args, sessionId, root, onRead) {
   const { toolCallId, query, offset, limit, charOffset } = args;
   const parsed = archiveTarget(toolCallId) ?? { key: toolCallId };
   if (!parsed || parsed.resultSeq !== undefined) return { error: "Invalid archive target" };
@@ -136,6 +136,7 @@ function readTarget(args, sessionId, root) {
   const base = catalog ? key.slice(0, -8) : key;
   const candidates = base.startsWith("cut:") ? [base.slice(4)] :
     /^(ingress|fold):/.test(base) ? [base] : ["ingress:" + base, base];
+  let source;
   let record = key === "fold:index" ? foldIndex(sessionId, root) : undefined;
   let skipped = 0;
   for (const id of candidates) {
@@ -146,6 +147,9 @@ function readTarget(args, sessionId, root) {
           base.startsWith("cut:") ? { cutId: id } : { toolCallId: id });
         if (found) {
           record = renderArchive(found, catalog);
+          // File reads and all tool aliases identify the same verified body.
+          // Ingress uses the original trial key, even after settlement.
+          if (!catalog) source = found.archiveKind === "ingress" ? found.targetId : ref.key + ".txt";
           break;
         }
       } catch (error) {
@@ -165,9 +169,12 @@ function readTarget(args, sessionId, root) {
       hits.push({ line: i + 1, text: lines[i].slice(Math.max(0, at - 60), at + 160) });
       if (hits.length >= Math.min(positiveInteger(limit, 20), MAX_MATCHES)) break;
     }
+    onRead?.(record.toolCallId, hits.length && query.trim() ? source : undefined);
     return { ...recordInfo(record), hits };
   }
-  return excerpt(record, start, end ? end - start + 1 : limit, charOffset);
+  const page = excerpt(record, start, end ? end - start + 1 : limit, charOffset);
+  if (!page.error) onRead?.(record.toolCallId, page.text.trim() ? source : undefined);
+  return page;
 }
 
 export function recallShadow(args, sessionId, root, options = {}) {
@@ -177,7 +184,7 @@ export function recallShadow(args, sessionId, root, options = {}) {
     return { error: "请只指定 toolCallId 或 pattern 中的一项。" };
   }
 
-  if (toolCallId !== undefined) return readTarget(args, sessionId, root);
+  if (toolCallId !== undefined) return readTarget(args, sessionId, root, options.onRead);
   if (charOffset !== undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
   let matches;
   if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
@@ -248,8 +255,9 @@ export function createRecallTool(onRead, canRead = () => true) {
     async execute(_callId, args, _signal, _onUpdate, ctx) {
       const manager = ctx.sessionManager;
       const sessionId = isPersisted(manager) && canRead(ctx) ? sessionIdOf(manager) : undefined;
-      const { text, ...details } = recallShadow(args, sessionId);
-      if (!details.error && details.toolCallId) onRead?.(details.toolCallId, ctx);
+      const { text, ...details } = recallShadow(args, sessionId, undefined, {
+        onRead: (target, source) => onRead?.(target, ctx, source),
+      });
       const description = JSON.stringify(details);
       return { content: [{ type: "text", text: text === undefined ? description : `${description}\n\n${text}` }], details };
     },

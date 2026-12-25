@@ -2,6 +2,9 @@
 
 - 新增 `/live-compact statusbar on|off`（别名 `status-bar`），可单独隐藏底部单行状态栏。设 `PI_LIVE_COMPACT_STATUS=0`、`false` 或 `off` 可默认隐藏。会话分别保存状态栏和三行面板的选择，`status` 与 `help` 显示状态栏开关（#11）。
 - 为 `live_compact_context` 说明折叠范围的起止 ID。`fold` 和 `replace` 在省略 `end_id` 时支持 `A..B` 简写，沿用原有授权、连续性和保护检查。无效端点、范围顺序和摘要内容分别给出提示（DSH #150）。
+- 新增会话级 `/live-compact disable` 和 `enable`，与冻结、状态栏独立保存。关闭时跳过三层处理和折叠邀请，已有归档仍可读（DSH #161）。
+- 识别 pi-ai 回放签名，保留已生效的剪裁。`latest` 在历史受保护且即将触及 Pi 自动压缩线时可提前归档新结果（DSH #168、#164）。
+- `latest` 按来源和用户轮次统计重读，跳过目录和空搜索。策略已评估且未重访的轮次按 0.9 衰减旧反馈（DSH #155、#156）。
 
 ## 0.3.0 - 2026-12-24
 

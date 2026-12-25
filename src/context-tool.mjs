@@ -69,8 +69,10 @@ export function contextTool(access) {
           return reply(withHint(recallShadow({ pattern: args.query, limit: args.limit }, sessionId, state.shadowPath), controller, args.limit !== undefined));
         }
         if (!args.target || (args.action === "find" && !args.query)) throw Error("Missing target or query");
-        const { text, ...details } = withHint(recallShadow({ ...args, toolCallId: args.target }, sessionId, state.shadowPath), controller, args.action !== "find" || args.limit !== undefined);
-        if (!blocked && !details.error) controller.reread(details.toolCallId);
+        const result = recallShadow({ ...args, toolCallId: args.target }, sessionId, state.shadowPath, {
+          onRead: blocked ? undefined : (target, source) => controller.recordRecall(target, source),
+        });
+        const { text, ...details } = withHint(result, controller, args.action !== "find" || args.limit !== undefined);
         return { content: [{ type: "text", text: JSON.stringify(details) + (text === undefined ? "" : "\n\n" + text) }], details };
       }
       if (!["fold", "replace"].includes(args.action) || !controller.settings.stageFold) throw Error("Stage fold disabled");

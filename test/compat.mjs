@@ -225,6 +225,21 @@ async function checkFold(version, host, core, scope, folder) {
   assert.match((await tool.execute("read-child", lookup, undefined, undefined, childCtx)).content[0].text, /child output/);
   handlers.get("session_start")[0]({ reason: "resume" }, ctx);
   assert.ok((await tool.execute("parent", lookup, undefined, undefined, ctx)).details.error);
+  // Exercise a pressure-only result through Pi's own extension runner.
+  ctx.model = { provider: "fixture", id: "fixture", api: "openai-completions",
+    contextWindow: 1000000, cost: { input: 1, cacheRead: 1, output: 1 } };
+  ctx.getContextUsage = () => ({ tokens: 980616, contextWindow: 1000000 });
+  const search = { type: "tool_result", toolName: "grep", toolCallId: "guarded",
+    input: {}, content: text("matched output\n".repeat(1200)), isError: false };
+  assert.equal(await runner.emitToolResult(search), undefined);
+  const prefix = manager.buildSessionProjection().messages;
+  const prepared = [...prefix, assistant([{ ...call("guarded", "grep"), thoughtSignature: "fixture" }])];
+  assert.deepEqual(await runner.emitContext(prepared), prepared);
+  const preview = await runner.emitToolResult(search);
+  assert.match(preview.content[0].text, /shadow:ingress:guarded/);
+  const recalled = await tool.execute("recover", { action: "read", target: "guarded" }, undefined, undefined, ctx);
+  assert.ok(recalled.content[0].text.endsWith(search.content[0].text));
+  assert.deepEqual(manager.buildSessionProjection().messages, prefix);
   handlers.get("session_shutdown")[0]();
 }
 
@@ -248,7 +263,7 @@ try {
     await checkHost(host);
     await checkFold(version, host, core, scope, logs);
     await checkSession(core, join(logs, version + "-sdk"));
-    console.log(`PASS Pi ${version} (L1, L2, L3, range shorthand, null elision, /live-compact statusbar, fork isolation, threshold, validation, runner, AgentSession, disk reopen, Anthropic + OpenAI Completions + Responses offline payloads)`);
+    console.log(`PASS Pi ${version} (L1, L2, L3, guarded pressure, range shorthand, null elision, /live-compact statusbar and disable/enable reload, fork isolation, threshold, validation, runner, AgentSession, disk reopen, Anthropic + OpenAI Completions + Responses offline payloads)`);
   }
 } finally {
   rmSync(logs, { recursive: true, force: true });

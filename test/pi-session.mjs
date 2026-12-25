@@ -84,8 +84,17 @@ export async function checkSession(core, root) {
     assert.equal(widgets.get("live-compact").length, 3);
     await command("freeze");
     assert.match(status.at(-1), /frozen/);
+    await command("disable");
+    await session.reload();
+    await command("status");
+    assert.match(notifications.at(-1), /session disabled .*freeze on[\s\S]*statusbar on$/);
     await command("unfreeze");
-    assert.doesNotMatch(status.at(-1), /frozen/);
+    assert.match(status.at(-1), /disabled/);
+    await command("enable");
+    await session.reload();
+    await command("status");
+    assert.match(notifications.at(-1), /session enabled .*freeze off[\s\S]*statusbar on$/);
+    assert.doesNotMatch(status.at(-1), /frozen|disabled/);
     await command("preset experimental");
     assert.match(status.at(-1), /experimental/);
     status.length = 0;

@@ -406,16 +406,17 @@ export function loadPreferences(id, root) {
     makePrivateDirectory(dir);
     const bytes = readRegularFile(join(dir, sessionKey(id) + ".json"), 1024);
     if (!bytes) return;
-    const { preset, frozen, panel, statusbar } = JSON.parse(bytes.toString("utf8"));
+    const { preset, frozen, enabled, panel, statusbar } = JSON.parse(bytes.toString("utf8"));
     if (!["latest", "experimental", "paper-v1"].includes(preset) || typeof frozen !== "boolean") return;
     const preferences = { preset, frozen };
+    if (typeof enabled === "boolean") preferences.enabled = enabled;
     if (typeof panel === "boolean") preferences.panel = panel;
     if (typeof statusbar === "boolean") preferences.statusbar = statusbar;
     return preferences;
   } catch { /* Untrusted or incomplete metadata cannot set options. */ }
 }
 
-export function savePreferences(id, root, { preset, frozen, panel, statusbar }) {
+export function savePreferences(id, root, { preset, frozen, enabled, panel, statusbar }) {
   if (!id) return false;
   const dir = join(root, ".settings");
   const target = join(dir, sessionKey(id) + ".json");
@@ -423,7 +424,7 @@ export function savePreferences(id, root, { preset, frozen, panel, statusbar }) 
   try {
     makePrivateDirectory(root);
     makePrivateDirectory(dir);
-    writeFileSync(staging, JSON.stringify({ preset, frozen, panel, statusbar }), { mode: 0o600, flag: "wx" });
+    writeFileSync(staging, JSON.stringify({ preset, frozen, enabled, panel, statusbar }), { mode: 0o600, flag: "wx" });
     try { renameSync(staging, target); }
     finally { rmSync(staging, { force: true }); }
     return true;

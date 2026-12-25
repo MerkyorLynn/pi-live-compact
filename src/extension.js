@@ -1,4 +1,4 @@
-import { appendOnlyReason, settings } from "./penro-route.js";
+import { appendOnlyReason, sessionPaused, settings } from "./penro-route.js";
 import { PenroSessionController } from "./penro-session.js";
 import { offload } from "./penro-ingress.js";
 import { contextTool } from "./context-tool.mjs";
@@ -162,6 +162,7 @@ export default function piLiveCompact(pi) {
         clearUi(ctx?.ui, state);
         state.penro?.invalidate();
         if (state.penro) {
+          state.penro.prepared = undefined;
           state.penro.proposed = undefined;
           state.penro.receipts.clear();
         }
@@ -204,14 +205,14 @@ export default function piLiveCompact(pi) {
   pi.on("session_before_compact", (event, ctx) => {
     if (event.reason !== "threshold" || !config.stageFold) return;
     try {
-      if (current(ctx).owner || state.frozen) return;
+      if (current(ctx).owner || sessionPaused(state)) return;
       const projection = ctx.sessionManager.buildSessionProjection?.();
       if (!projection) return;
       const items = itemsFromProjection(projection.entries ?? []);
       const messages = projection.messages ?? items.map(item => item.message);
-      if (!messages.length || appendOnlyReason(config.appendOnlyGuard, ctx.model, messages)) return;
       const penro = state.penro;
       if (items.length) penro.reconcile(items);
+      if (!messages.length || protectedReason(ctx, messages)) return;
       if ((deferStaleThreshold(event, penro.receipts) && hasRoom(messages, penro.window)) ||
           phantomLengthThreshold(messages, penro.window)) {
         log({ event: "defer_threshold" });
@@ -233,51 +234,68 @@ export default function piLiveCompact(pi) {
       willRetry: event?.willRetry === true, error: safeSliceStart(String(event?.errorMessage || ""), 500) });
   });
 
-  function protectedReason(ctx, items) {
-    return appendOnlyReason(config.appendOnlyGuard, ctx.model, items.map(item => item.message));
+  function protectedReason(ctx, messages) {
+    const penro = state.penro;
+    if (penro.prepared?.route === penro.route && penro.prepared.guard) return penro.prepared.guard;
+    return appendOnlyReason(config.appendOnlyGuard, ctx.model, messages);
   }
 
   function access(ctx, action) {
     syncSession(ctx);
     const peer = peerOwnsBoundary(ctx);
-    const items = action === "read" ? [] : itemsFromProjection(ctx.sessionManager.buildSessionProjection().entries);
+    const needsProjection = action === "find" || (action !== "read" && !sessionPaused(state) && !peer);
+    const items = needsProjection ? itemsFromProjection(ctx.sessionManager.buildSessionProjection().entries) : [];
     const penro = controller(ctx);
-    const blocked = state.unsafeFork ? "Ambiguous session fork" :
+    const paused = state.unsafeFork ? "Ambiguous session fork" :
       peer ? (state.owner === "penro-loop" ? "Penro Loop" : "Billion Context") + " owns this session" :
-      state.frozen ? "Live Compact is frozen" :
-      protectedReason(ctx, items) ? "Append-only reasoning guard" : undefined;
-    if (blocked) penro.invalidate();
-    if (!blocked && ["fold", "replace"].includes(action)) pinCurrentSession(ctx);
+      state.enabled === false ? "Live Compact is disabled for this session" :
+      state.frozen ? "Live Compact is frozen" : undefined;
+    const guarded = protectedReason(ctx, items.map(item => item.message));
+    if (paused || guarded) penro.invalidate();
+    // Guarded routes may still recall and learn from archived content.
+    const write = action === "fold" || action === "replace";
+    const blocked = paused ?? (write && guarded ? "Append-only reasoning guard" : undefined);
+    if (write && !blocked) pinCurrentSession(ctx);
     return { state, controller: penro, items, blocked, persisted: !state.unsafeFork && isPersisted(ctx.sessionManager) };
   }
 
   if (hybrid) {
     pi.on("before_agent_start", (_event, ctx) => {
       syncSession(ctx);
-      if (!peerOwnsBoundary(ctx) && !state.frozen) controller(ctx).onUserTurn();
+      if (!peerOwnsBoundary(ctx) && !sessionPaused(state)) controller(ctx).onUserTurn();
     });
     if (config.ingressOffload) pi.on("tool_result", (event, ctx) => {
       try {
         syncSession(ctx);
-        if (peerOwnsBoundary(ctx) || state.frozen) return;
+        if (peerOwnsBoundary(ctx) || sessionPaused(state)) return;
         pinCurrentSession(ctx);
-        const result = offload(event, ctx, state, controller(ctx), config);
+        const penro = controller(ctx);
+        const result = offload(event, ctx, state, penro, config, () => {
+          if (penro.prepared && penro.prepared.route !== penro.route) return false;
+          const entries = ctx.sessionManager.buildSessionProjection?.()?.entries ?? [];
+          return protectedReason(ctx, itemsFromProjection(entries).map(item => item.message));
+        });
         refreshUi(ctx, state);
         return result;
       } catch (error) {
         log({ event: "ingress_failed", error: error.code || error.name });
       }
     });
-    if (config.stageFold) pi.on("context", (event, ctx) => {
+    pi.on("context", (event, ctx) => {
       try {
         syncSession(ctx);
-        if (peerOwnsBoundary(ctx) || state.frozen) return;
-        pinCurrentSession(ctx);
+        if (peerOwnsBoundary(ctx) || sessionPaused(state)) return;
         const penro = controller(ctx);
         const items = itemsFromProjection(ctx.sessionManager.buildSessionProjection().entries);
         penro.reconcile(items);
-        if (!state.releaseShadow || protectedReason(ctx, items) ||
-            appendOnlyReason(config.appendOnlyGuard, ctx.model, event.messages)) {
+        // A prepared request can contain replay data absent from Pi's projection.
+        // Retain only its route and the extra guard, never the prompt or signature.
+        const projected = appendOnlyReason(config.appendOnlyGuard, ctx.model, items.map(item => item.message));
+        const guard = projected ? undefined : appendOnlyReason(config.appendOnlyGuard, ctx.model, event.messages);
+        penro.prepared = { route: penro.route, guard };
+        if (!config.stageFold) return;
+        pinCurrentSession(ctx);
+        if (!state.releaseShadow || projected || guard) {
           penro.invalidate();
           return;
         }
@@ -297,7 +315,7 @@ export default function piLiveCompact(pi) {
       if (current(ctx).owner) return;
       const penro = state.penro;
       if (kind === "turn") penro.recordUsage(event.message);
-      if (state.frozen) {
+      if (sessionPaused(state)) {
         if (kind === "turn") state.unread = [...(event.toolResultEntryIds ?? [])];
         return;
       }
@@ -350,6 +368,8 @@ export default function piLiveCompact(pi) {
         log({ event: "edit_not_applied", targetId, attempts, blacklisted: attempts >= 3 });
       }
       state.pending = [];
+      // The projection confirms earlier edits even if this boundary stops early.
+      penro.reconcile(items);
 
       if (isTurn) {
         if (turnSkipReason) {
@@ -361,12 +381,11 @@ export default function piLiveCompact(pi) {
         return;
       }
 
-      penro.reconcile(items);
       if (isTurn && hybrid) {
         const results = event.toolResults ?? event.toolResultEntryIds.flatMap(id => byId.get(id) ?? []);
         penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath));
       }
-      const guard = protectedReason(ctx, items);
+      const guard = protectedReason(ctx, [...items.map(item => item.message), event.message]);
       if (guard) {
         penro?.invalidate();
         log({ event: "append_only", reason: guard });
@@ -410,7 +429,7 @@ export default function piLiveCompact(pi) {
   }
 
   pi.on("agent_settled", (_, ctx) => {
-    if (current(ctx).owner || state.frozen) return;
+    if (current(ctx).owner || sessionPaused(state)) return;
     if (state.penro.proposed) {
       const entries = ctx.sessionManager.buildSessionProjection?.()?.entries;
       if (entries) state.penro.reconcile(itemsFromProjection(entries));
@@ -422,8 +441,8 @@ export default function piLiveCompact(pi) {
   if (process.env.PI_LIVE_COMPACT_SETTLE_SWEEP === "1") {
     pi.on("agent_before_settle", (event, ctx) => boundary(event, ctx, "settle"));
   }
-  if (recallEnabled) pi.registerTool(createRecallTool((target, ctx) => {
-    if (!current(ctx).owner && !state.frozen) state.penro.reread(target);
+  if (recallEnabled) pi.registerTool(createRecallTool((target, ctx, source) => {
+    if (!current(ctx).owner && !sessionPaused(state)) state.penro.recordRecall(target, source);
   }, ctx => {
     syncSession(ctx);
     return !state.unsafeFork;
