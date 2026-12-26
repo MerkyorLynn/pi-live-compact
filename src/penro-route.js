@@ -26,6 +26,9 @@ export const sessionPaused = state => state.enabled === false || state.frozen;
 
 const present = value => typeof value === "string" && value.trim().length > 0;
 const responsesApi = api => /(?:^|-)responses$/i.test(api ?? "");
+// @earendil-works/pi-ai stores plain OpenAI-completions reasoning field names
+// in thinkingSignature so replay re-emits the same plain text field.
+const plainReasoningFields = new Set(["reasoning_content", "reasoning", "reasoning_text"]);
 
 function protectedDetails(value) {
   const details = value.reasoning_details ?? value.reasoningDetails;
@@ -34,14 +37,35 @@ function protectedDetails(value) {
       item.thinkingSignature, item.thoughtSignature].some(present)));
 }
 
-function signedBlock(block) {
+function signedThinkingSignature(value, api) {
+  if (!present(value)) return false;
+  if (api !== "openai-completions") return true;
+  const trimmed = value.trim();
+  if (plainReasoningFields.has(trimmed)) return false;
+  // pi-ai encodes OpenRouter reasoning_details as a JSON array and Copilot
+  // reasoning_opaque as a JSON object inside thinkingSignature.
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return protectedDetails({ reasoning_details: parsed });
+      }
+    } catch {
+      return true;
+    }
+    return true;
+  }
+  return true;
+}
+
+function signedBlock(block, api) {
   if (!block) return false;
   if (block.type === "redacted_thinking") return true;
   // Pi can bind a thought signature to the subsequent tool call or text block.
   if (present(block.thoughtSignature) || protectedDetails(block)) return true;
   return ["thinking", "reasoning", "reasoning.encrypted"].includes(block.type) && (block.redacted === true ||
-    [block.signature, block.thinkingSignature, block.encrypted_content, block.encryptedContent,
-      block.data].some(present));
+    signedThinkingSignature(block.thinkingSignature, api) ||
+    [block.signature, block.encrypted_content, block.encryptedContent, block.data].some(present));
 }
 
 // Some adapters carry pi-ai v2 replay metadata outside the visible blocks.
@@ -53,7 +77,7 @@ function protectedReplay({ source, content }) {
     present(source.provider) && present(source.model) && response.provider === source.provider &&
     response.model === source.model && Array.isArray(replay.blocks) && replay.blocks.length === content.length &&
     replay.blocks.every((b, i) => b && b.type === content[i]?.type) &&
-    replay.blocks.some(b => b.type === "reasoning" && signedBlock(b));
+    replay.blocks.some(b => b.type === "reasoning" && signedBlock(b, response.api));
 }
 
 function protectedMessage(message) {
@@ -62,7 +86,7 @@ function protectedMessage(message) {
   if (!Array.isArray(message.content)) return false;
   // Google stores a thought signature here. Other APIs use textSignature for ordinary IDs.
   const google = message.api === "google-generative-ai" || message.api === "google-vertex";
-  return message.content.some(block => signedBlock(block) ||
+  return message.content.some(block => signedBlock(block, message.api) ||
     (google && block?.type === "text" && present(block.textSignature))) || protectedReplay(message);
 }
 

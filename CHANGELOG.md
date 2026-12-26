@@ -1,3 +1,9 @@
+## 0.3.2 - 2026-12-26
+
+- **修复 `openai-completions` 明文推理模型误触发 `protected-replay`（P0）**：`@earendil-works/pi-ai` 的 `openai-completions` 适配器会在普通明文思考块的 `thinkingSignature` 字段中写入源字段名（`"reasoning_content"` / `"reasoning"` / `"reasoning_text"`），或在 OpenRouter 场景写入 JSON 编码的 `reasoning_details`。修复 [penro-route.js](src/penro-route.js) 仅对真正的签名/加密/不透明回放态（Anthropic 签名、Google `thoughtSignature`/`textSignature`、OpenAI Responses、`reasoning.encrypted`、`reasoning_opaque` 等）启用只追加保护，解除 HY4 Flash、STEP-5、DeepSeek、GLM、Qwen、Kimi、MiniMax、llama.cpp、vLLM 等模型上 L2 局部裁剪与 L3 阶段折叠被误锁的问题；格式异常或非 `openai-completions` 路由继续 fail-closed 保护。
+- **状态栏与 `/live-compact status` 增补 `append-only` 守卫态提示**：当会话真正处于签名/Responses 只追加保护时，紧凑状态栏和详情面板明确显示 `append-only` 徽标，便于直观排查。
+- 回归测试扩展至 `152/152` 全绿，并通过 Pi `1.5.2` / `1.7.0` / `1.11.0` / `1.12.0` 四版本真实宿主兼容测试及 `HY4-Flash` 实盘 L2 裁剪与续轮冒烟验证。
+
 ## 0.3.1 - 2026-12-26
 
 - 新增 `/live-compact statusbar on|off`（别名 `status-bar`），可单独隐藏底部单行状态栏。设 `PI_LIVE_COMPACT_STATUS=0`、`false` 或 `off` 可默认隐藏。会话分别保存状态栏和三行面板的选择，`status` 与 `help` 显示状态栏开关（#11）。

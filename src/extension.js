@@ -63,7 +63,7 @@ function tailEstimates(items, accepted) {
 }
 
 function sessionState(sessionId) {
-  return { sessionId, unsupported: false, skipAfterCompact: false, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
+  return { sessionId, unsupported: false, skipAfterCompact: false, appendOnly: undefined, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
 }
 
 function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
@@ -200,6 +200,7 @@ export default function piLiveCompact(pi) {
 
   registerControls(pi, current);
   pi.on("model_select", (_, ctx) => {
+    state.appendOnly = undefined;
     if (state.penro) refreshUi(ctx, current(ctx));
   });
   pi.on("session_before_compact", (event, ctx) => {
@@ -226,6 +227,7 @@ export default function piLiveCompact(pi) {
     if (ctx && current(ctx).owner) return;
     state.penro?.onNativeCompacted();
     state.skipAfterCompact = true;
+    state.appendOnly = undefined;
     refreshUi(ctx, state);
     log({ event: "compact", reason: event?.reason || "unknown", willRetry: event?.willRetry === true });
   });
@@ -293,10 +295,12 @@ export default function piLiveCompact(pi) {
         const projected = appendOnlyReason(config.appendOnlyGuard, ctx.model, items.map(item => item.message));
         const guard = projected ? undefined : appendOnlyReason(config.appendOnlyGuard, ctx.model, event.messages);
         penro.prepared = { route: penro.route, guard };
+        state.appendOnly = projected || guard || undefined;
         if (!config.stageFold) return;
         pinCurrentSession(ctx);
         if (!state.releaseShadow || projected || guard) {
           penro.invalidate();
+          refreshUi(ctx, state);
           return;
         }
         const notice = penro.notice(items);
@@ -386,6 +390,7 @@ export default function piLiveCompact(pi) {
         penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath));
       }
       const guard = protectedReason(ctx, [...items.map(item => item.message), event.message]);
+      state.appendOnly = guard || undefined;
       if (guard) {
         penro?.invalidate();
         log({ event: "append_only", reason: guard });

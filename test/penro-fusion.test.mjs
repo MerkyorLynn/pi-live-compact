@@ -48,7 +48,7 @@ function setup(t, env = {}) {
   };
   const add = (id, message) => entries.push({ sourceEntry: { id }, messages: [message] });
   const user = id => add(id, { role: "user", content: id });
-  const assistant = (id, content) => add(id, { role: "assistant", content });
+  const assistant = (id, content, extra = {}) => add(id, { role: "assistant", content, ...extra });
   const result = (id, content, name = "bash") => add("res" + id, { role: "toolResult", toolCallId: id, toolName: name, content });
   const round = (id, content = text(raw)) => { assistant(id, [call(id)]); result(id, content); };
   const boundary = (id, args = {}) => hooks.turn_end({
@@ -924,6 +924,48 @@ test("#168 recognizes Pi signatures and correctly bound replay without scanning 
   assert.equal(check(block, { source: { ...source, provider: "other" } }), undefined);
   source.replayState.response.api = "openai-completions";
   assert.equal(check(block, { source }), undefined);
+});
+
+test("v0.3.2 ignores plain openai-completions reasoning field names in thinkingSignature while keeping encrypted/opaque signatures guarded", async t => {
+  const check = (block, other = {}) => appendOnlyReason("auto", {}, [{ role: "assistant", content: [block], ...other }]);
+  // Plain reasoning field markers stored by @earendil-works/pi-ai openai-completions are not cryptographic signatures.
+  for (const field of ["reasoning_content", "reasoning", "reasoning_text", " reasoning_content "]) {
+    const block = { type: "thinking", thinking: "plain chain of thought", thinkingSignature: field };
+    assert.equal(check(block, { api: "openai-completions" }), undefined);
+    // On Anthropic / unknown APIs the same string remains fail-closed protected.
+    assert.equal(check(block, { api: "anthropic-messages" }), "protected-replay");
+    assert.equal(check(block), "protected-replay");
+  }
+  // OpenAI-completions JSON-encoded reasoning_details: plain text/summary allowed, encrypted/signed guarded.
+  const plainDetails = JSON.stringify([{ type: "reasoning.text", text: "plain" }, { type: "reasoning.summary", summary: "ok" }]);
+  assert.equal(check({ type: "thinking", thinking: "x", thinkingSignature: plainDetails }, { api: "openai-completions" }), undefined);
+  const encDetails = JSON.stringify([{ type: "reasoning.encrypted", data: "ciphertext" }]);
+  assert.equal(check({ type: "thinking", thinking: "x", thinkingSignature: encDetails }, { api: "openai-completions" }), "protected-replay");
+  const signedDetails = JSON.stringify([{ type: "reasoning.text", text: "x", signature: "sig-1" }]);
+  assert.equal(check({ type: "thinking", thinking: "x", thinkingSignature: signedDetails }, { api: "openai-completions" }), "protected-replay");
+  // Copilot reasoning_opaque JSON object, malformed JSON, empty array, and opaque strings stay fail-closed guarded.
+  const opaqueObj = JSON.stringify({ field: "reasoning_content", reasoning_opaque: "opaque-token" });
+  for (const sig of [opaqueObj, "[broken", "[]", "opaque-blob"]) {
+    assert.equal(check({ type: "thinking", thinking: "x", thinkingSignature: sig }, { api: "openai-completions" }), "protected-replay");
+  }
+  // End-to-end: openai-completions model with reasoning_content runs L2 cuts + L3 fold normally, while guarded route surfaces append-only badge.
+  const f = setup(t);
+  const { status } = observeUi(f);
+  f.ctx.model = { id: "hy4-flash", provider: "openai", api: "openai-completions", contextWindow: 200000 };
+  f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
+  history(f, 2);
+  f.assistant("rplain", [{ type: "thinking", thinking: "plan", thinkingSignature: "reasoning_content" }, call("rplain")], { api: "openai-completions" });
+  f.result("rplain", text("x".repeat(8000)));
+  f.round("tail");
+  assert.ok(f.boundary("tail")?.entries.length > 0);
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
+  assert.ok(f.notice());
+  assert.doesNotMatch(await f.command("status"), /append-only/);
+  f.assistant("rsigned", [{ type: "thinking", thinking: "secret", thinkingSignature: "anthropic-sig" }, call("rsigned")], { api: "anthropic-messages" });
+  f.result("rsigned", text("ok"));
+  assert.equal(f.boundary("rsigned"), undefined);
+  assert.match(await f.command("status"), /append-only/);
+  assert.match(status.at(-1), /append-only/);
 });
 
 test("#168 a late guard or stop retains only the cut that Pi actually committed", async t => {

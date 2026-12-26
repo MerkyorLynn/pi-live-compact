@@ -4,7 +4,7 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-[中文](README.md) · v0.3.1
+[中文](README.md) · v0.3.2
 
 Pi Live Compact archives long tool results, trims finished tasks, and invites the model to summarize earlier work when the expected savings justify a rewrite. Pi keeps the original session history and handles native compaction near the context limit.
 

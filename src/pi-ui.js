@@ -11,7 +11,7 @@ const showStatusbar = state => state.statusbar ?? state.penro.settings.statusbar
 function lines(state, compact = false) {
   const { stats, settings, policy, window, latest, grant } = state.penro;
   const mode = !settings.ingressOffload && !settings.stageFold ? "classic" : settings.localCut ? "hybrid" : "penro";
-  const badge = state.owner ? "standby" : state.enabled === false ? "disabled" : state.frozen ? "frozen" : grant ? "notice" : mode;
+  const badge = state.owner ? "standby" : state.enabled === false ? "disabled" : state.frozen ? "frozen" : state.appendOnly ? "append-only" : grant ? "notice" : mode;
   const title = "Live Compact [" + mode + "/" + settings.preset + "]" + (badge === mode ? "" : " " + badge);
   const cache = stats.input ? Math.round(100 * stats.cached / stats.input) + "%" : "—";
   if (compact) return [
