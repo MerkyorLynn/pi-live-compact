@@ -85,10 +85,22 @@ function pressureCandidate({ toolName, content, isError, details }) {
     (details?.exitCode ?? details?.exit_code ?? 0) === 0;
 }
 
+function allowStructuredContent(name, structuredContent) {
+  if (structuredContent === undefined) return true;
+  if (name === "read") return typeof structuredContent === "string";
+  if (name === "bash" || name === "powershell") {
+    return Boolean(
+      structuredContent && typeof structuredContent === "object" &&
+      !Array.isArray(structuredContent) && typeof structuredContent.output === "string",
+    );
+  }
+  return false;
+}
+
 export function offload(event, ctx, state, controller, settings, guarded) {
   const { toolName: name, toolCallId: callId, content, details, isError, input } = event;
   if (sessionPaused(state) || !settings.ingressOffload || !state.releaseShadow || !validArchiveId("ingress", callId) ||
-      event.parentToolCallId || event.structuredContent !== undefined || excluded.has(name) ||
+      event.parentToolCallId || !allowStructuredContent(name, event.structuredContent) || excluded.has(name) ||
       (name === "str_replace_editor" && input?.command !== "view") ||
       !Array.isArray(content) || !content.length ||
       content.some(b => b.type !== "text" || typeof b.text !== "string") ||
@@ -139,5 +151,10 @@ export function offload(event, ctx, state, controller, settings, guarded) {
   controller.recordOffload(target, total - cost, backup.path);
   controller.log({ event: "ingress", target, savedTokens: total - cost,
     ...(!priced ? { reason: "append-only-pressure" } : {}) });
-  return { content: [{ type: "text", text: preview.toWellFormed() }], details, isError };
+  return {
+    content: [{ type: "text", text: preview.toWellFormed() }],
+    details,
+    isError,
+    ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+  };
 }

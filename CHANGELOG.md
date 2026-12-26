@@ -1,3 +1,8 @@
+## 0.3.3 - 2026-12-26
+
+- **修复 Pi 1.11+ 内置 `bash`/`read`/`powershell` 附带 `structuredContent` 导致 L1 入口归档被跳过（#12）**：Pi 1.11 起内置纯文本工具结果也会附带 `structuredContent`（`read` 为字符串，`bash`/`powershell` 为含字符串 `output` 的对象）。更新 [penro-ingress.js](src/penro-ingress.js) 仅对内置 `read`（字符串 `structuredContent`）和 `bash`/`powershell`（`structuredContent.output` 为字符串）放行 L1 归档与预览替换，并原样透传 `structuredContent` 不影响下游脚本；其他自定义工具结构化载荷与图片继续保持跳过。感谢 `@lyongji` 精准复现与建议！
+- 回归测试扩展至 `153/153` 全绿。
+
 ## 0.3.2 - 2026-12-26
 
 - **修复 `openai-completions` 明文推理模型误触发 `protected-replay`（P0）**：`@earendil-works/pi-ai` 的 `openai-completions` 适配器会在普通明文思考块的 `thinkingSignature` 字段中写入源字段名（`"reasoning_content"` / `"reasoning"` / `"reasoning_text"`），或在 OpenRouter 场景写入 JSON 编码的 `reasoning_details`。修复 [penro-route.js](src/penro-route.js) 仅对真正的签名/加密/不透明回放态（Anthropic 签名、Google `thoughtSignature`/`textSignature`、OpenAI Responses、`reasoning.encrypted`、`reasoning_opaque` 等）启用只追加保护，解除 HY4 Flash、STEP-5、DeepSeek、GLM、Qwen、Kimi、MiniMax、llama.cpp、vLLM 等模型上 L2 局部裁剪与 L3 阶段折叠被误锁的问题；格式异常或非 `openai-completions` 路由继续 fail-closed 保护。

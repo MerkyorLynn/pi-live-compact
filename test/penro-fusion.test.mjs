@@ -131,6 +131,25 @@ test("L1 excludes mutations, nested results, images, structured results, vault r
   assert.deepEqual([...shadowRecords("test", f.shadow)], []);
 });
 
+test("L1 handles Pi 1.11 builtin bash/read/powershell text structuredContent while skipping others", t => {
+  const f = setup(t);
+  const longRead = "z".repeat(48004);
+  for (const [id, tool, body, structuredContent] of [
+    ["pi111-bash", "bash", raw, { output: raw, truncated: false, exit_code: 0, wall_time_seconds: 0.1 }],
+    ["pi111-ps", "powershell", raw, { output: raw, truncated: false, exit_code: 0 }],
+    ["pi111-read", "read", longRead, longRead],
+  ]) {
+    const input = event(id, body, { toolName: tool, structuredContent });
+    const output = f.hooks.tool_result(input, f.ctx);
+    assert.ok(output?.content[0].text.includes(`[shadow:ingress:${id}]`), `${tool} should offload`);
+    assert.equal(output.structuredContent, structuredContent, `${tool} should preserve structuredContent`);
+  }
+  // Non-text or non-builtin structuredContent must stay skipped.
+  assert.equal(f.hooks.tool_result(event("skip-custom", raw, { toolName: "custom_mcp", structuredContent: { output: raw } }), f.ctx), undefined);
+  assert.equal(f.hooks.tool_result(event("skip-read-obj", longRead, { toolName: "read", structuredContent: { lines: [] } }), f.ctx), undefined);
+  assert.equal(f.hooks.tool_result(event("skip-bash-num", raw, { toolName: "bash", structuredContent: { output: 123 } }), f.ctx), undefined);
+});
+
 test("L1 read and error floors, structured preview, overrides and long fast path", t => {
   const f = setup(t);
   const send = (id, chars, extra) => f.hooks.tool_result(event(id, "z".repeat(chars), extra), f.ctx);
