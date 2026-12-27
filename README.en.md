@@ -65,8 +65,15 @@ The IDs above are examples. Copy IDs from the current notice. With `end_id` omit
 
 ## Benchmarks
 
-These charts report the v0.3.0 runs. See the [Chinese README](README.md) for the test conditions, caveats, and earlier results.
+Latest **v0.3.3** dual-track Paper §4.2 (`arXiv:2612.27532` Table 3, STEP-5, native `1M` + `275K`, 612 runs: `1M` LongDS-145 `27.59% → 49.66%` (`+22.07 pp`, `+32` solved, `99.53%` KV, `0` native compactions); `275K` LongDS-145 `37.24% → 45.52%` (`+8.28 pp`)) and frontend/backend full-matrix runs. See the [Chinese README](README.md) for detailed test conditions, caveats, and earlier results.
+
+![Pi Live Compact v0.3.3 Paper §4.2 dual-track benchmark (1M & 275K)](docs/benchmark-pi-v033-paper-1m-275k.png)
 
 ![Pi Live Compact v0.3.0 frontend and backend benchmarks](docs/benchmark-pi-v030-fe-be.png)
 
+<details>
+<summary>Earlier paper benchmark chart · v0.3.0 (HY4 Flash 1M)</summary>
+
 ![Pi Live Compact v0.3.0 multi-step SWE and LongDS results](docs/benchmark-pi-v030-paper-swe-longds.png)
+
+</details>
