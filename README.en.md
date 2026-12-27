@@ -83,14 +83,20 @@ Run `npm test` for the unit and integration suite. `npm run test:compat` checks 
 
 ## Benchmarks
 
+The **v0.3.4** Paper §4.2 benchmark (`arXiv:2612.27532` Table 3) ran **306/306** native `1M` turns on Pi 1.7.0 + **DeepSeek-V4.1-Flash**:
+- **Multi-step SWE React-8**: strict binary pass rate jumped from **`0/8` to `4/8` (`+50.0 pp`)** (`100%` on S1–S4, `97.62%` on S5–S7, beating stock on all `8/8` stages), continuous mean **`82.26% → 88.39% (+6.13 pp)`**, total input **`-27.7%` (`-51.65M`)**, peak context **`982.5K → 385.1K (-60.8%)`**, and **`0`** native compactions (`1 → 0`).
+- **LongDS-145 & combined**: **`0`** native compactions (`1 → 0`), peak **`983.6K → 850.2K`** (`623K` after late L2+L3, `98.20%` KV), combined 306-turn input **`401.21M → 369.83M (-7.8%, -31.38M)`**. LongDS-145 accuracy was `79/145` vs stock `86/145` (`-4.83 pp`, with 5 of the 7-turn difference occurring in the first 33-turn `food` project before L2/L3 fired; `football` led stock `32/42` vs `28/42`).
+
+![Pi Live Compact v0.3.4 Paper §4.2 native 1M benchmark](docs/benchmark-pi-v034-ds41flash-1m.png)
+
+<details>
+<summary>Earlier benchmark charts · v0.3.3 (STEP-5 1M & 275K) and v0.3.0 (frontend/backend & HY4 Flash 1M)</summary>
+
 The **v0.3.3** Paper §4.2 benchmark (`arXiv:2612.27532` Table 3) covered 612 STEP-5 runs across native `1M` and `275K` windows. LongDS-145 rose from `27.59%` to `49.66%` at `1M` (`+22.07 pp`, `+32` solved, `99.53%` KV, `0` native compactions) and from `37.24%` to `45.52%` at `275K` (`+8.28 pp`). See the [Chinese README](README.md) for test conditions, React-8 regressions, and earlier frontend and backend results.
 
 ![Pi Live Compact v0.3.3 Paper §4.2 dual-track benchmark (1M & 275K)](docs/benchmark-pi-v033-paper-1m-275k.png)
 
 ![Pi Live Compact v0.3.0 frontend and backend benchmarks](docs/benchmark-pi-v030-fe-be.png)
-
-<details>
-<summary>Earlier paper benchmark chart · v0.3.0 (HY4 Flash 1M)</summary>
 
 ![Pi Live Compact v0.3.0 multi-step SWE and LongDS results](docs/benchmark-pi-v030-paper-swe-longds.png)
 
