@@ -6,10 +6,19 @@ import { compactionRoom, reserveTokens } from "./pi-compaction.js";
 import { resolvePreset } from "./penro-presets.js";
 import { verifyFold } from "./shadow.mjs";
 import { inventoryContext, PolicyController, resolveModelConservatism, resolvePriceRates, resolvePricingCliff } from "./penro-policy.js";
-import { activeUser, archivePlans, foldDrafts, groupsOf, makeGrant, planFold, prefixKey, soloCall } from "./penro-fold.js";
-import { textOf } from "./plan.mjs";
+import { archivePlans, foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
+import { estimateTokens, textOf } from "./plan.mjs";
 
 export const PAUSED = "Stage fold paused after repeated rejections; do not retry fold—continue the task normally (automatic compaction remains active)";
+const URGENT_GAP = 4;
+const POST_FOLD_GAP = 8;
+const MIN_URGENT_RELIEF = 256;
+
+// Capture only immutable identifiers and restrictions. The live grant is
+// revoked at turn_end, before any pending projection edits are applied.
+function followUpScope({ user, revisionOnly, bypass, spans, blocks }) {
+  return { user, revisionOnly, bypass, spans: new Map(spans), blocks: new Map(blocks) };
+}
 
 export class PenroSessionController {
   steps = 0;
@@ -49,6 +58,7 @@ export class PenroSessionController {
     this.window = window;
     this.room = compactionRoom(ctx.model, piSettings, usage);
     const reserve = reserveTokens(ctx.model, piSettings);
+    this.reserve = reserve;
     const route = JSON.stringify([provider, api, id, window, reserve]);
     if (route !== this.route) this.invalidate();
     this.route = route;
@@ -61,7 +71,7 @@ export class PenroSessionController {
     this.cacheWriteMultiplier = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
     const config = {
       ...this.tier, usableWindow: Math.max(1, window - reserve), rates: this.rates,
-      cliff: resolvePricingCliff(id), cacheWriteMultiplier: this.cacheWriteMultiplier,
+      cliff: resolvePricingCliff(id), cacheWriteMultiplier: this.cacheWriteMultiplier, planUrgentWork,
     };
     if (this.policy) this.policy.updateConfig(config);
     else this.policy = new PolicyController(config);
@@ -69,10 +79,26 @@ export class PenroSessionController {
   }
 
   invalidate() {
-    this.grant = this.intent = this.lastRequest = undefined;
+    this.followUp = this.lastRequest = undefined;
+    this.invalidateProjection();
+  }
+
+  // An L2 edit revokes the current projection, but the next request must
+  // still be restricted to the fingerprints of the original invitation.
+  invalidateProjection() {
+    this.grant = this.intent = undefined;
+    this.noticeDelivered = false;
+  }
+
+  resetIgnores() {
+    this.noticeDelivered = false;
+    this.ignoreStreak = this.noticeCooldown = this.urgentCooldown = 0;
   }
 
   resetRejections() {
+    this.resetIgnores();
+    this.postFoldUntil = 0;
+    this.exchangeTokens = 0;
     this.strikes = this.consecutive = this.cooldown = 0;
     this.paused = false;
   }
@@ -89,7 +115,7 @@ export class PenroSessionController {
       this.cooldown = this.steps + 12;
     } else if (this.strikes >= 2 || this.consecutive >= 3) {
       this.paused = true;
-      if (this.consecutive >= 3) this.cooldown = this.steps + Math.min(32, 8 * (this.consecutive - 1));
+      this.cooldown = this.steps + Math.min(32, 8 * (this.consecutive - 1));
     }
     if (this.paused) this.invalidate();
     this.log({ event: "fold_rejected", strikes: this.strikes, paused: this.paused, cooldown: this.cooldown });
@@ -98,6 +124,7 @@ export class PenroSessionController {
   onUserTurn() {
     this.prepared = undefined;
     this.invalidate();
+    this.resetIgnores();
     this.strikes = 0;
     this.paused = false;
     this.lastRead.clear();
@@ -178,11 +205,45 @@ export class PenroSessionController {
     this.stats.peak = Math.max(this.stats.peak, input);
   }
 
-  observe(message, results = [], root) {
+  rejectAttempt(reason, anchor) {
+    // queue() runs before observe(). Remove the live grant immediately so
+    // a matching error result cannot be charged a second time.
+    const scope = this.grant;
+    this.invalidate();
+    this.reject(reason);
+    if (anchor && scope && !scope.retry && !this.foldPaused()) {
+      this.followUp = { kind: "retry", scope: followUpScope(scope), anchor, step: this.steps + 1 };
+    }
+  }
+
+  observe(message, results = [], root, entryId) {
+    const failed = failedCalls(results);
+    const calls = Array.isArray(message?.content) ? message.content.filter(b => b.type === "toolCall") : [];
+    const contextCalls = calls.filter(c => c.name === "live_compact_context");
+    const rejected = contextCalls.some(c => failed.has(c.id) && ["fold", "replace"].includes(c.arguments?.action));
+    const anchor = entryId && "r" + entryId;
+    // Pi can return a schema error before invoking the tool at all.
+    if (this.grant && rejected) this.rejectAttempt("Invalid fold arguments", calls.length === 1 && anchor);
+
     this.steps++;
+    if (this.noticeDelivered && !this.intent) {
+      const scope = this.grant;
+      this.ignoreStreak++;
+      this.noticeCooldown = this.steps + Math.min(32, 8 * 2 ** (this.ignoreStreak - 1));
+      this.urgentCooldown = this.steps + URGENT_GAP;
+      this.invalidate();
+      // A successful solitary search may use the original invitation on
+      // the next step. It never reissues the notice or renews a retry.
+      const search = contextCalls[0];
+      if (anchor && calls.length === 1 && search?.arguments?.action === "find" &&
+          !failed.has(search.id) && scope && !scope.retry) {
+        this.followUp = { kind: "search", scope: followUpScope(scope), anchor, step: this.steps };
+      }
+    }
+    this.grant = undefined;
+    this.noticeDelivered = false;
     this.expireOffloads();
     if (!Array.isArray(message?.content)) return;
-    const failed = failedCalls(results);
     const files = new Set();
     const targets = new Set();
     for (const call of message.content) {
@@ -230,6 +291,8 @@ export class PenroSessionController {
       const observation = plan.observation;
       this.policy.onSurfaceDelta(observation.summaryTokens - observation.removedTokens);
       this.resetRejections();
+      this.postFoldUntil = this.steps + POST_FOLD_GAP;
+      this.exchangeTokens = proposed.exchangeTokens ?? 0;
       if (plan.correction) {
         this.log({ event: "correction", target: plan.target });
         continue;
@@ -241,14 +304,14 @@ export class PenroSessionController {
       this.log({ event: "stage_fold", target: plan.target, ...observation });
     }
     this.stats.saved += Math.max(0, saved);
-    if (saved > 0 && appliedCount === proposed.plans.length) {
+    if (saved > (proposed.exchangeTokens ?? 0) && appliedCount === proposed.plans.length) {
       this.receipts.clear();
       this.receipts.add(proposed.callId);
     }
   }
 
   onLocalPrune(cuts, items) {
-    this.invalidate();
+    this.invalidateProjection();
     const inv = inventoryContext(groupsOf(items));
     const latestUser = items.findLastIndex(item => item.message.role === "user");
     const savings = { active: 0, done: 0 };
@@ -267,37 +330,58 @@ export class PenroSessionController {
 
   notice(items) {
     if (!this.settings.stageFold || this.foldPaused()) return;
-    const groups = groupsOf(items);
-    const prior = this.grant;
-    const request = [this.steps, this.latest, groups.length, groups.at(-1)?.id, activeUser(groups)].join(":");
-    if (this.lastRequest === request) {
-      if (!prior || prior.key === prefixKey(groups)) return prior?.notice;
-      this.invalidate();
-      return;
+    if (this.intent || this.followUp?.step > this.steps) return;
+    const groups = groupsOf(items, this.log);
+    const key = prefixKey(groups);
+    // configure() refreshes pressure and peak usage independently. A second
+    // callback cannot create another economic step or replace a scoped offer.
+    if (this.lastRequest?.step === this.steps) {
+      if (this.lastRequest.key !== key) {
+        this.grant = undefined;
+        this.noticeDelivered = false;
+      }
+      return this.noticeDelivered ? this.grant?.notice : undefined;
     }
+    const follow = this.followUp;
     this.invalidate();
-    this.lastRequest = request;
+    this.lastRequest = { step: this.steps, key };
     const measured = groups.reduce((sum, g) => sum + g.tokens, 0);
-    const decision = this.policy.decide(groups, Math.max(measured, this.latest));
-    // Revision-only offers never authorize the deletion of checkpoints
-    // that have not met the economic fold trigger.
-    if (this.settings.preset === "experimental" && (decision.shouldNotify || this.reviewSummary)) {
-      const summaries = groups.filter(g => g.kind === "summary" && g.complete);
-      if (summaries.length && !decision.authorizedSummaryIds.length && !decision.urgent) {
-        const ids = summaries.slice(-8).map(g => g.id);
+    const quiet = this.steps < Math.max(this.noticeCooldown, this.postFoldUntil);
+    const allowUrgent = this.steps >= this.urgentCooldown;
+    const minimumRelief = this.steps < this.postFoldUntil ? this.exchangeTokens + MIN_URGENT_RELIEF : 0;
+    const decision = this.policy.decide(groups, Math.max(measured, this.latest), {
+      quiet, allowUrgent, minimumRelief, deferNotice: true,
+    });
+    const anchor = groups.at(-1);
+    if (follow && (follow.step !== this.steps || follow.anchor !== anchor?.id || !anchor.complete || !anchor.maintenance)) return;
+    if (!follow && (!allowUrgent || (quiet && !decision.urgent))) return;
+
+    const prior = follow?.scope;
+    const revision = prior ? prior.revisionOnly :
+      (decision.shouldNotify || this.reviewSummary) && !decision.authorizedSummaryIds.length && !decision.urgent;
+    if (this.settings.preset === "experimental" && revision) {
+      const ids = decision.inventory.summaryNodes.slice(-8).map(g => g.id);
+      if (ids.length) {
         decision.revisionOnly = true;
         decision.authorizedSummaryIds = ids;
-        decision.authorizedIds = decision.shouldNotify ? [...ids, ...decision.authorizedIds] : ids;
+        decision.authorizedIds = [...ids, ...(decision.shouldNotify || prior ? decision.authorizedWorkIds : [])];
         decision.shouldNotify = true;
       }
     }
     this.reviewSummary = false;
-    const retry = prior?.retryStep && prior.retryStep === groups.at(-1)?.id;
-    if (retry ? prior.retry : !decision.shouldNotify) return;
-    const grant = makeGrant(groups, decision, this.tier, retry ? prior : undefined);
+    if (!follow && !decision.shouldNotify) return;
+    const grant = makeGrant(groups, decision, this.tier, prior, this.log, this.policy.est);
     if (!grant) return;
-    this.grant = { ...grant, key: prefixKey(groups) };
-    return grant.notice;
+    // Only a meaningful reduction in the *visible* ranges may interrupt
+    // post-fold pacing. Budget for both a checkpoint and the next exchange.
+    const bypass = this.steps < this.postFoldUntil && (decision.urgent || prior?.bypass);
+    if (bypass && grant.relief < minimumRelief) return;
+    this.grant = { ...grant, key, bypass, retry: follow?.kind === "retry" };
+    this.noticeDelivered = follow?.kind !== "search";
+    if (this.noticeDelivered) {
+      this.policy.onNoticeDelivered(decision);
+      return grant.notice;
+    }
   }
 
   queue(callId, changes, items, state) {
@@ -307,14 +391,20 @@ export class PenroSessionController {
       const active = soloCall(groups, callId);
       if (this.intent || !this.grant || this.grant.key !== prefixKey(groups.slice(0, -1))) throw Error("No current fold notice");
       const plans = planFold(groups, this.grant, changes);
+      const receipt = { queued: plans.map(plan => plan.target), boundary: "turn_end" };
+      // Corrections append a fact while keeping the original checkpoint.
+      const saved = plans.reduce((n, p) => n + (p.correction ? 0 : p.observation.removedTokens)
+        - p.observation.summaryTokens, 0);
+      const exchangeBudget = this.grant.bypass ? saved - MIN_URGENT_RELIEF : Infinity;
+      if (active.tokens + estimateTokens(JSON.stringify(receipt)) > exchangeBudget) {
+        throw Error("Insufficient net saving after maintenance exchange");
+      }
       archivePlans(plans, state);
-      this.intent = { callId, active: active.id, plans, key: this.grant.key };
+      this.intent = { callId, active: active.id, plans, key: this.grant.key, exchangeBudget };
       this.grant = undefined;
-      return { queued: plans.map(plan => plan.target), boundary: "turn_end" };
+      return receipt;
     } catch (error) {
-      if (error.message === "Fold must be called alone") this.invalidate();
-      else if (this.grant) this.grant.retryStep = groups.at(-1)?.id;
-      this.reject(error.message);
+      this.rejectAttempt(error.message, error.message !== "Fold must be called alone" && groups.at(-1)?.id);
       throw error;
     }
   }
@@ -330,6 +420,11 @@ export class PenroSessionController {
         event.entries.some(e => e.type === "compaction" || intent.plans.some(p => p.ids.includes(e.targetId)))) {
       throw Error("Stale stage boundary");
     }
+    // Another extension may have expanded the tool result after queue().
+    if (active.tokens > intent.exchangeBudget) {
+      this.reject("Insufficient net saving after maintenance exchange");
+      return;
+    }
     try {
       if (!state.releaseShadow || !intent.plans.every(p => verifyFold(p.target, p.checksum, state.sessionId, state.shadowPath))) {
         throw Error("Unavailable session archive");
@@ -344,6 +439,7 @@ export class PenroSessionController {
     if (correction.correction) {
       if (event.entries.some(e => active.ids.includes(e.targetId))) throw Error("Stale correction anchor");
       correction.ids = active.ids;
+      correction.groupIds = [active.id];
       Object.assign(correction.observation, {
         kind: "append", pool: "active", removedTokens: active.tokens, removedSummaryTokens: 0, removedSummaryCount: 0,
       });
@@ -356,7 +452,8 @@ export class PenroSessionController {
         observation.compactionOutputTokens = Math.max(1, Math.round(output * observation.summaryTokens / total));
       }
     }
-    this.proposed = { plans: intent.plans, callId: intent.callId };
-    return { entries: [...event.entries, ...foldDrafts(intent.plans)] };
+    const drafts = foldDrafts(intent.plans, groups);
+    this.proposed = { plans: intent.plans, callId: intent.callId, exchangeTokens: active.tokens };
+    return { entries: [...event.entries, ...drafts] };
   }
 }

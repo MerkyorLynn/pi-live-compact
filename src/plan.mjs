@@ -46,6 +46,12 @@ export function resolvePressureTokens(contextWindow, startTokens = URGENT_TOKENS
   return Math.min(Math.floor(contextWindow * PRESSURE_RATIO), Math.max(floor, contextWindow - PRESSURE_HEADROOM));
 }
 
+export function resolveMaxRewriteRatio(env = process.env) {
+  const raw = String(env.PI_LIVE_COMPACT_MAX_REWRITE_RATIO ?? "").trim();
+  const ratio = Number(raw);
+  return raw && Number.isFinite(ratio) && ratio >= 0 ? ratio : 8;
+}
+
 export function resolveGuardUserSpans(env = process.env, { totalTokens, contextWindow, startTokens } = {}) {
   const raw = String(env.PI_LIVE_COMPACT_GUARD_USER_SPANS ?? "").trim();
   if (raw) {
@@ -115,10 +121,15 @@ function isCommonBmpCjk(code) {
 }
 
 export function estimateTokens(text) {
+  return Math.ceil(tokenQuarters(text) / 4);
+}
+
+// Preserve fractional costs when comparing parts of one rendered notice.
+export function tokenQuarters(text) {
   if (!text) return 0;
   const value = String(text);
   const length = value.length;
-  if (!HAS_NON_LATIN1.test(value)) return Math.ceil(length / 4);
+  if (!HAS_NON_LATIN1.test(value)) return length;
   let quarters = length;
   for (let i = 0; i < length; i++) {
     const code = value.charCodeAt(i);
@@ -138,7 +149,7 @@ export function estimateTokens(text) {
     }
     if (code >= 0x0305 && CJK_SINGLE.test(value[i])) quarters += 5;
   }
-  return Math.ceil(quarters / 4);
+  return quarters;
 }
 
 export function textOf(content) {

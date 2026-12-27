@@ -51,7 +51,7 @@ export function contextTool(access) {
       offset: integer, limit: integer, charOffset: integer,
       changes: array(object({
         start_id: { ...string(256), description: 'First group ID from the current notice. For A..B use {start_id: "A", end_id: "B"}. For one group use its ID and omit end_id.' },
-        end_id: { ...string(256), description: 'Last group ID, inclusive ("B" in A..B). Omit for a single group. All groups must be adjacent, listed and of one type within one user turn.' },
+        end_id: { ...string(256), description: 'Last group ID, inclusive ("B" in A..B). Omit for a single group. Stay inside one listed block. Its range includes every adjacent group between the endpoints.' },
         text: { [kind]: "Union", anyOf: [string(32000), { [kind]: "Null", type: "null" }] },
         correction: { [kind]: "Boolean", type: "boolean", description: "Experimental only. Append a factual correction for one summary at the tail." },
         override: { [kind]: "Boolean", type: "boolean", description: "Experimental only. Permit a non-shrinking rewrite of one summary in place." },
@@ -63,7 +63,6 @@ export function contextTool(access) {
       const sessionId = persisted ? state.sessionId : undefined;
       const reply = details => ({ content: [{ type: "text", text: JSON.stringify(details) }], details });
       if (args.action === "read" || args.action === "find") {
-        if (args.action === "find" && controller.grant) controller.grant.retryStep = groupsOf(items).at(-1)?.id;
         if (args.action === "find" && !args.target) {
           if (args.queries) return reply(findGroups(items, controller, args));
           return reply(withHint(recallShadow({ pattern: args.query, limit: args.limit }, sessionId, state.shadowPath), controller, args.limit !== undefined));

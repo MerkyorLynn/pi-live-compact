@@ -328,6 +328,14 @@ export function pruneShadow(root, sessionId, turnIndex) {
   }
 }
 
+// A card can be priced before creating the backup. Only rememberOriginal
+// verifies that a readable copy actually exists at this destination.
+export function shadowTarget(sessionId, targetId, root) {
+  const dir = vaultDirectory(sessionId, root);
+  const key = targetKey(sessionId, targetId);
+  return { dir, key, path: join(dir, `${key}.txt`) };
+}
+
 export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnIndex, deferPrune = false } = {}) {
   const targetId = String(cut.targetId || cut.toolCallId || "");
   function unavailable(status, reason) {
@@ -337,15 +345,13 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
   if (!targetId || !sessionId) return unavailable("unavailable", !targetId ? "missing_target" : "missing_session");
 
   const base = resolve(root);
-  const session = sessionKey(sessionId);
-  const key = targetKey(sessionId, targetId);
+  const { dir, key, path } = shadowTarget(sessionId, targetId, base);
   const body = Buffer.from(cut.text);
   const checksum = sha256(body);
   try {
     makePrivateDirectory(base);
     const folder = join(base, "v3");
     makePrivateDirectory(folder);
-    const dir = join(folder, session);
     makePrivateDirectory(dir);
     const ref = { dir, key, version: "v3" };
     const maxBytes = Math.max(META_MAX_BYTES, body.length);
@@ -355,7 +361,7 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
       return { status: "exists", path: prior.path };
     }
 
-    const oldDir = sessionDirectory(base, "v2", session);
+    const oldDir = sessionDirectory(base, "v2", sessionKey(sessionId));
     if (oldDir) {
       const old = readShadowRecord({ dir: oldDir, key, version: "v2" }, sessionId, {
         maxBytes: Math.max(RECALL_MAX_BYTES, body.length * 6 + META_MAX_BYTES),
@@ -367,7 +373,6 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
         directoryBytes(dir, directoryInfo(dir), true, Date.now()) + body.length + 2048 > shadowMaxBytes())) {
       return unavailable("full", "archive_limit");
     }
-    const path = join(dir, `${key}.txt`);
     const metaPath = join(dir, `${key}.meta.json`);
     if (!writeNewFile(path, body)) {
       const existing = readRegularFile(path, body.length);

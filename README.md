@@ -6,15 +6,15 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-**v0.3.3 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
+**v0.3.4 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
 
 ## v0.3.3 论文 §4.2 双轨实测（STEP-5 · 原生 1M & 275K · 612 轮终判）
 
-对齐 **`arXiv:2612.27532` §4.2 Table 3**，Pi 1.7.0 + **STEP-5** 完整跑完 **原生 1M** 与 **275K 对齐**双轨（`LongDS-145` 580 轮由独立零温裁判 `GLM-5.3 Flash (temp=0)` XML 终判 + `React-8` 32 阶段官方 Playwright/Vitest 连续评分，合计 **612/612** 完赛）：
+对齐 **`arXiv:2612.27532` §4.2 Table 3**，Pi 1.7.0 + **STEP-5** 测试 **原生 1M** 与 **275K 对齐**双轨（`LongDS-145` 580 轮由独立零温裁判 `GLM-5.3 Flash (temp=0)` XML 终判 + `React-8` 32 阶段官方 Playwright/Vitest 连续评分，合计 **612/612** 轮有终判记录，含超时）：
 
 - **原生 1M · LongDS-145 准确率近翻倍**：`40/145 (27.59%) → 72/145 (49.66%, +22.07 pp / +32 题净胜)`，`food 18→19`、`football 7→24`、`earthquakes 10→18`、`movies 5→11` 四大项目全线净胜；全程仅 `L1=2 / L2=50 / L3=0`、**`0` 次原生大压缩**、**KV 命中 `99.53%`** 直达 `960K` 峰值。
 - **275K 对齐 · LongDS-145 同样大幅胜出**：`54/145 (37.24%) → 66/145 (45.52%, +8.28 pp / +12 题净胜)`，其中 `earthquakes` 从 `6/36` 跃升至 `20/36 (+38.9 pp)`。
-- **1M React-8 与诚实调优结论**：`1M React-8` 后半程 `S5–S8` 四阶全线反超原版（`S5 88.6%`、`S6 91.4%`、`S7 67.1%`、`S8 72.9%` vs 原版 `65.2%–65.9%`），但 `S2–S4` 构建中断归零拉低均分（`45.7%` vs `68.6%`）；同时 `275K` 紧窗下 L3 触发偏密（`651/176` 次）推高重写量，已锁定为下一版 `v0.3.4` 首要调优项，建议非 Codex 宿主默认采用原生 **`1M`** 窗口。
+- **React-8 回归与超时**。原生 `1M` 下，`S5–S8` 四个阶段得分均超过原版（`88.6%`、`91.4%`、`67.1%`、`72.9%`），但 `S1–S4` 均达到 3,600 秒超时上限，均分从 `68.61%` 降至 `45.71%`。`275K` 下，`S2/S3/S8` 超时，均分从 `94.82%` 降至 `57.36%`。同一窗口下的 LongDS-145 触发了 651 次 L3 折叠。以上均为 `v0.3.3` 数据，`v0.3.4` 在这组任务上的表现仍需复测。
 
 ![Pi Live Compact v0.3.3 原生 1M & 275K 论文 §4.2 基准全量实测](docs/benchmark-pi-v033-paper-1m-275k.png)
 
@@ -82,9 +82,17 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 1. **L1** 在 Pi 的 `tool_result` 中按缓存读写价格、预期保留步数、重读概率和实测预览长度决定是否归档。读取工具的下限为 12,000 token，错误结果至少为 8,000 token。超过 200,000 字符时直接比较预览和正文大小。保留结构化摘要或首尾摘录、首条诊断和 `[shadow:ingress:<id>]`。编辑、写入、召回、嵌套调用、含图或结构化返回值、备份目录读取均跳过。无法保存可读取的完整原文时原样返回。
 2. **L2** 沿用下文的自适应任务护栏。只在后续投影确认卡片已应用后，才按净节省量调整 Penro 的租金和上下文变化基线。再次裁剪预览也须净省至少 200 token，并保留归档指针。
-3. **L3** 用历史工作积累的缓存成本、重写成本、模型价格阶梯和剩余窗口决定何时邀请折叠。临时通知只出现在本次请求中，最多 8 项、估计 800 token。只接受单独发出的 `live_compact_context` 调用。模型用 `fold` 或其别名 `replace` 提交有序的 `changes`，每项包含 `start_id`、可选的 `end_id` 和摘要 `text`。工具返回 `queued` 后，扩展会在匹配的 `turn_end` 再核对备份、用户、模型和完整配对，向 Pi 提交一组 `context_edit`，提供摘要时保留首条助手消息并隐藏其余已完成条目。Pi 逐条持久化草稿。原始会话文件仍保有旧条目。
+3. **L3** 用历史工作积累的缓存成本、重写成本、模型价格阶梯和剩余窗口决定何时邀请折叠。临时通知只出现在本次请求中，最多列出 8 个独立区块，估计不超过 800 token。只接受单独发出的 `live_compact_context` 调用。模型用 `fold` 或其别名 `replace` 提交有序的 `changes`，每项包含 `start_id`、可选的 `end_id` 和摘要 `text`。工具返回 `queued` 后，扩展会在匹配的 `turn_end` 再核对备份、用户、模型和完整配对，向 Pi 提交一组 `context_edit`，提供摘要时保留首条助手消息并隐藏其余已完成条目。Pi 逐条持久化草稿。原始会话文件仍保有旧条目。
 
-范围 `A..B` 对应 `{"start_id":"A","end_id":"B"}`，包含两端。单项只填 `start_id`，省略 `end_id`。省略 `end_id` 时也可把范围写成 `"start_id":"A..B"`。范围内的各组必须在本次邀请中列出，顺序连续、类型相同且属于同一用户回合。
+范围 `A..B` 对应 `{"start_id":"A","end_id":"B"}`，包含两端。单项只填 `start_id`，省略 `end_id`。省略 `end_id` 时也可把范围写成 `"start_id":"A..B"`。每个区块包含同一用户回合内所有连续、同类型且已获授权的组，包括两端之间未逐一显示的 ID。建议每个区块只写一条摘要。不同区块分开提交，避开受保护的尾部。跨界时，工具会指出阻挡组的 ID、原因及拆分方法。
+
+L3 用实际目录估算摘要开销。每条归档按 UTF-8 JSON 计量，上限为 8 MiB，超限时按完整组拆分。单组超限则保留原文并记录 `fold_excluded`。实验预设只允许修订时，逐条显示摘要 ID。合并时若显式删除旧条目，已完成工作、当前工作和摘要各自只能指定一个接收方，归档链接与节省量只计入同类接收方。
+
+同一步、同一投影内刷新用量会复用原决定。忽略邀请后，普通邀请依次暂停 8、16、32 次请求，之后上限为 32 次。即使忽略普通邀请后窗口立即变紧，紧急邀请也要等待 4 次请求。单独调用 `find` 成功后照常计入退避，原授权可静默沿用一步。新用户回合、已确认的折叠或 Pi 原生压缩会清零忽略次数。
+
+折叠被拒（包括参数校验失败）后，最多立即补发一次邀请，只允许重试内容未变且仍获授权的组。同一用户回合连续两次被拒后，本回合暂停折叠。第二次失败的步骤结束后若立即进入新用户回合，仍需等待 7 次请求。
+
+Pi 确认折叠生效后，普通邀请暂停 8 次请求。紧急邀请提前到来时，扣除摘要和维护调用及其结果后，预计至少要净省 256 token。仅含维护调用的交互无法触发新折叠。Pi 原生压缩独立于这些计时。相邻摘要可通过一次显式折叠合并。读取上下文时保留原消息边界，避免追加新摘要时改写已有缓存前缀。
 
 单项 `text: null` 会先将完整原文存入 `fold:<id>`，再隐藏整组助手调用及对应结果。合并不相邻的摘要时，按出现顺序提交两项，中间条目保持原样。以下 ID 仅作示例。
 
@@ -96,7 +104,7 @@ Pi TUI 和 Pi Web 通过 `ctx.ui` 显示状态。页脚和三行面板包含模�
 
 阶段折叠按 Pi 的 `compaction.modelOverrides["provider/model"].reserveTokens`、`compaction.reserveTokens`、16,384 的顺序预留窗口。仅当最新折叠已在投影中生效而用量仍过时，或出现输出极短的 `length` 结束，且投影仍有余量时，才会请求取消本次阈值压缩。手动压缩和溢出恢复照常执行。
 
-同一用户请求中连续尝试两次被拒后暂停折叠，存储不可用时立即暂停。跨请求重复失败还会触发按步骤计算的冷却。正常任务和 Pi 原生压缩可继续运行。Billion Context 接管期间或检测到独立 Penro Loop（`penro_context` 工具或 `/penro` 扩展命令）时暂停新归档和历史改写，仍可读取当前会话已有记录。
+存储不可用时立即暂停折叠。跨请求重复失败还会延长冷却。正常任务和 Pi 原生压缩可继续运行。Billion Context 接管期间或检测到独立 Penro Loop（`penro_context` 工具或 `/penro` 扩展命令）时暂停新归档和历史改写，仍可读取当前会话已有记录。
 
 `PI_LIVE_COMPACT_APPEND_ONLY_GUARD=auto` 在 OpenAI Responses 的 GPT-6.2 及以上版本、o3、o4 上暂停历史改写。投影中的助手消息仍含加密推理、签名思考或 `redacted_thinking` 时，换模型后也继续保护。同时识别 pi-ai 的工具调用签名和对齐的回放元数据。保护中途生效时，已投影的剪裁仍计入统计。入口归档和读取仍可用。设为 `on` 始终保护，设为 `off` 关闭保护。
 
@@ -142,7 +150,7 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.3` | 三种预设、会话开关与冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
+| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.4` | 三种预设、会话开关与冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
 | **[dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** | `v1.3.3` | Penro Loop v1.2.0 三层融合、Web 底部遥测胶囊、会话开关与冻结 | `dsh plugin add dsh-live-compact` | [1.1.17 历史成绩](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md) 49/60，Rubric 1,154/1,173 |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
@@ -173,13 +181,15 @@ pi install git:github.com/MerkyorLynn/pi-live-compact
 ## L2 本地剪裁规则
 
 1. 默认起切线为窗口的 25%，上限 4.8 万、下限 1000 token。`PI_LIVE_COMPACT_START` 支持绝对值 `20000` 或窗口百分比 `10%`。usage 或窗口未知时保留原文。
-2. **自适应当前用户任务护栏**：高压放开线为 `min(floor(W × 0.85), max(startTokens, W − 24,576))`（如 `200K → 170k`、`1M → 850k`、`32K → 8k`）。低于该线时默认 `guardUserSpans = 1`，完整保护当前未结束任务，并在下一条用户消息的首个 `turn_end` 一次性清空上一已完结任务的合格长结果（避免 `1M` 大窗口下同任务误切与二次缓存失效）；达到高压线时自动放开 `guardUserSpans = 0` 并保留最近 3 个工具轮原文。显式设置 `PI_LIVE_COMPACT_GUARD_USER_SPANS` 或 `PI_LIVE_COMPACT_KEEP_ROUNDS` 始终优先；当步未读工具结果在模型首读前始终完整保留。
+2. **自适应当前用户任务护栏**的高压放开线为 `min(floor(W × 0.85), max(startTokens, W − 24,576))`（如 `200K → 170k`、`1M → 850k`、`32K → 8k`）。低于该线时默认 `guardUserSpans = 1`，完整保护当前未结束任务，并从下一条用户消息的首个 `turn_end` 开始批量评估已完结任务的长结果。达到高压线时自动放开 `guardUserSpans = 0` 并保留最近 3 个工具轮原文。显式设置 `PI_LIVE_COMPACT_GUARD_USER_SPANS` 或 `PI_LIVE_COMPACT_KEEP_ROUNDS` 始终优先。当步未读工具结果在模型首读前始终完整保留。
 3. 更早的工具结果少于 1000 token 就跳过，不回头凑。
 4. 同一工具轮里每个符合条件的长结果都可以切；`read` 不再阻塞旁边的 `bash` 或其它结果。
 5. 卡片保留调用参数、开头、末尾摘录和原文取回方式，并保留图片块。普通 `read` 结果省略错误行摘录。标记「只留指针」的 3.2 万 token 阈值只影响措辞。每刀至少节省 200 个估算 token。
 6. 失败结果默认保留原文。成功小切后以最新的 toolResult 卡片保护其左侧前缀。
 7. 原生压缩成功后跳过下一次符合评估条件的轮，失败后继续评估。先前扩展已提交压缩草稿时，本次边界让路。压缩或分支摘要后，等投影出现 user 消息再评估。
 8. 窗口快满时由 Pi 自己的压缩生成摘要。扩展独立收起已经结束的旧工具结果。
+
+低于高压线时，如果预计重写量超过整批净节省量的 **8 倍**，L2 会推迟本次回合末剪裁，后续回合重新评估。重写量从第一张替换卡片起算到末尾，后续卡片按替换后的大小计入，整段只算一次。估算包括 shell 输出、分支与压缩摘要、自定义消息及保留的图片（每张 1,200 token）。已排除的 shell 命令计为零，遇到未知消息结构时推迟本次剪裁。例如净省 1,000 token 时，允许重写最多 8,000 token。达到高压线后跳过倍数检查，其他保护仍然生效。日志用 `cache_rewrite` 标记推迟，并记录 `rewriteTokens`、`netSaved` 和 `maxRewriteRatio`。
 
 卡片开头是 `spine-checkpoint`。持久化会话在 `~/.pi/agent/live-compact/shadow/v3/` 下保存原始工具文本和带 SHA256 的元数据（支持无硬链文件系统的独占直写回退）。默认卡片给出备份路径和行数，可用内置 `read` 的 `offset` 与 `limit` 读取；启用 `PI_LIVE_COMPACT_RECALL=1` 时卡片省略宿主机绝对路径，改为引导 `live_compact_recall` 按 `toolCallId` 取回。已有 v2 记录仍可读。**持久化会话默认在备份不可用时拒切（fail-closed）**，需显式设 `PI_LIVE_COMPACT_REQUIRE_BACKUP=0` 才允许无备份切割；内存会话只在当前投影中切割、不落盘原文。同一目标的正文发生变化时拒切。卡片截断保持 UTF-16 代理对完整。`read` 卡片会提示底层文件可能已修改。
 
@@ -200,6 +210,7 @@ POSIX 上备份目录使用 `0700`，文件使用 `0600`。Windows 无 ACL 保�
 | `PI_LIVE_COMPACT_APPEND_ONLY_GUARD` | auto | `auto`、`on` 或 `off` |
 | `PI_LIVE_COMPACT_START` | 自动（`min(48k, 25%)`） | 起切线，支持绝对 token 数（如 `20000`）或窗口百分比（如 `10%`） |
 | `PI_LIVE_COMPACT_PRESSURE` | 自动（`min(85%, W−24576)`） | 自适应护栏的高压放开线，支持绝对 token 数或窗口百分比（如 `70%`） |
+| `PI_LIVE_COMPACT_MAX_REWRITE_RATIO` | 8 | 低于高压线时，回合末允许的重写量与整批净节省量之比。支持正数，设为 `0` 关闭倍数检查 |
 | `PI_LIVE_COMPACT_GUARD_USER_SPANS` | 自动（`<高压线=1 / ≥高压线=0`） | 显式保护最近 N 条 user span；设为 `0` 退回每轮保留 3 轮的旧策略 |
 | `PI_LIVE_COMPACT_KEEP_ROUNDS` | 3（护栏下旧任务=0） | 高压/无护栏时保留的最近工具轮数；显式设置后同时作用于已完结旧任务 |
 | `PI_LIVE_COMPACT_KEEP_TOKENS` | 0 | 保留区工具结果的文本 token 预算，0 为无限制。保留轮数大于 0 时至少保留最新轮 |
@@ -218,7 +229,7 @@ POSIX 上备份目录使用 `0700`，文件使用 `0600`。Windows 无 ACL 保�
 
 召回工具只查当前持久化会话，支持 `toolCallId` 加 1 起算的 `offset` / `limit`。每次至多返回 20,000 个 UTF-16 单元。长行截断时，保持 offset 和 limit 不变，用返回的 nextCharOffset 作为下一次的 charOffset，可完整拼回原文。`pattern` 支持关键词或 `/regex/flags`，默认最多找 20 条，显式上限为 100 条；每条命中附带最多 5 行 1 起算的 `matchLines`（含代理对安全预览与 `moreMatches` 标记），累计扫描字节上限为 `64 MiB`（超限返回 `scanTruncated: true` 与 `scannedBytes`）。工具按 SHA256 校验、跳过超过 8 MiB 的备份，并可回显位于系统临时目录下的 bash 完整输出路径。
 
-`npm test` 运行离线单测。`npm run test:compat` 从 npm 官方 registry 解析最新版，在 `.compat/` 缓存 Pi 1.5.2、1.7.0、1.11.0、最新 1.x 和 latest（去重），检查真实宿主的斜杠命令、参数校验、空值删除、会话投影、磁盘重开及三种提供方的离线请求体。安装失败即报错。`node test/billion-compat.mjs` 运行六个本机兼容场景。
+`npm test` 运行离线单测。`npm run test:compat` 从 npm 官方 registry 解析最新版，在 `.compat/` 缓存 Pi 1.5.2、1.7.0、1.11.0、最新 1.x 和 latest（去重），检查真实宿主的斜杠命令、参数校验、空值删除、会话投影、磁盘重开及 Anthropic、OpenAI Completions、OpenAI Responses 和 Google 的离线请求体。安装失败即报错。已有本地缓存时，可用 `npm_config_offline=true npm run test:compat` 检查固定版本和已缓存的 Pi 1.x 宿主。离线模式不查询 registry，SDK 通过内存接收测试事件流。`node test/billion-compat.mjs` 运行六个本机兼容场景。
 
 ## 范围
 

@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import piLiveCompact from "../src/extension.js";
-import { estimateTokens, textOf } from "../src/plan.mjs";
+import { CARD_HEADER, estimateTokens, resolveMaxRewriteRatio, textOf, tokenQuarters } from "../src/plan.mjs";
 import { appendOnlyReason, settings } from "../src/penro-route.js";
-import { directory } from "../src/penro-directory.js";
-import { groupsOf, makeGrant, planFold } from "../src/penro-fold.js";
+import { checkpointMinima, checkpointMinimum, directory, directoryText } from "../src/penro-directory.js";
+import { foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork } from "../src/penro-fold.js";
+import { deletionBoundaryError, PolicyController } from "../src/penro-policy.js";
 import { PAUSED, PenroSessionController } from "../src/penro-session.js";
-import { loadPreferences, readShadowRecord, shadowRecords } from "../src/shadow.mjs";
+import { hasRoom } from "../src/pi-compaction.js";
+import { loadPreferences, readShadowRecord, rememberOriginal, shadowRecords } from "../src/shadow.mjs";
 
 const text = value => [{ type: "text", text: value }];
 const call = (id, name = "bash") => ({ type: "toolCall", id, name, arguments: {} });
@@ -183,6 +185,11 @@ test("L2 retains ingress pointers and retires only confirmed net reductions befo
   f.round("one", preview.content);
   f.user("new");
   f.round("two");
+  // Recutting this small preview would rewrite the entire 21K-token result.
+  // Verify deferral first, then exercise the original pointer and rent contract.
+  assert.equal(f.boundary("two"), undefined);
+  assert.match(readFileSync(f.log, "utf8"), /cache_rewrite/);
+  process.env.PI_LIVE_COMPACT_MAX_REWRITE_RATIO = "0";
   const cuts = f.boundary("two").entries;
   assert.equal(cuts.length, 1);
   const card = textOf(cuts[0].replacement.content);
@@ -199,6 +206,84 @@ test("L2 retains ingress pointers and retires only confirmed net reductions befo
   assert.equal((await f.execute({ action: "read", target: "one" })).details.bytes, 100000);
   assert.equal((await f.execute({ action: "read", target: "cut:resone" })).details.bytes, Buffer.byteLength(textOf(preview.content)));
   assert.equal((await f.execute({ action: "read", target: "cut:one" })).details.bytes, Buffer.byteLength(textOf(preview.content)));
+});
+
+test("L2 rewrite ratio accepts zero and positive overrides and defaults to eight", () => {
+  assert.equal(resolveMaxRewriteRatio({}), 8);
+  for (const value of ["", "  ", "-1", "Infinity", "bad"]) {
+    assert.equal(resolveMaxRewriteRatio({ PI_LIVE_COMPACT_MAX_REWRITE_RATIO: value }), 8);
+  }
+  assert.equal(resolveMaxRewriteRatio({ PI_LIVE_COMPACT_MAX_REWRITE_RATIO: "0" }), 0);
+  assert.equal(resolveMaxRewriteRatio({ PI_LIVE_COMPACT_MAX_REWRITE_RATIO: " 2.5 " }), 2.5);
+});
+
+function longRewrite(t, count) {
+  const f = setup(t, { GUARD_USER_SPANS: "1", STAGE_FOLD: "0" });
+  const usage = { tokens: 200000, contextWindow: 1000000 };
+  f.ctx.getContextUsage = () => usage;
+  f.user("old");
+  for (let i = 0; i < count; i++) f.round("item" + i, text("x".repeat(4000)));
+  f.user("current");
+  f.round("tail", text("x".repeat(138076 * 4)));
+  const events = () => readFileSync(f.log, "utf8").trim().split("\n").map(JSON.parse);
+  const turn = () => events().findLast(e => e.event === "turn");
+  return { ...f, usage, events, turn };
+}
+
+test("L2 defers a 21-cut batch with a long suffix, then applies it at the pressure threshold", t => {
+  const f = longRewrite(t, 21);
+  assert.equal(f.boundary("tail"), undefined);
+  const deferred = f.turn();
+  assert.equal(deferred.reason, "cache_rewrite");
+  assert.equal(deferred.maxRewriteRatio, 8);
+  assert.equal(deferred.candidates, 21);
+  assert.equal(deferred.accepted, 0);
+  assert.ok(deferred.rewriteTokens > 138076);
+  assert.ok(deferred.rewriteTokens > 8 * deferred.netSaved);
+  assert.ok(!f.events().some(e => ["cut", "local_prune"].includes(e.event)));
+  assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+  f.usage.tokens = 850000;
+  const { entries } = f.boundary("tail");
+  assert.equal(entries.length, 21);
+  const cuts = f.events().filter(e => e.event === "cut");
+  assert.equal(cuts.length, 21);
+  assert.equal(deferred.netSaved, cuts.reduce((sum, c) => sum + c.originalTokens - c.cardTokens, 0));
+  assert.equal(deferred.rewriteTokens, cuts[0].cardTokens + cuts[0].tailTokens);
+  f.apply(entries);
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(f.events().find(e => e.event === "local_prune").delta, -deferred.netSaved);
+});
+
+test("L2 counts the post-cut suffix once and admits exactly 8x net savings", t => {
+  const f = longRewrite(t, 3);
+  assert.equal(f.boundary("tail"), undefined);
+  const { netSaved, rewriteTokens } = f.turn();
+  const exact = 8 * netSaved - (rewriteTokens - 138076);
+  assert.ok(exact > 0);
+  const tail = f.entries.at(-1).messages[0];
+  tail.content = text("x".repeat((exact + 1) * 4));
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(f.turn().rewriteTokens, 8 * netSaved + 1);
+  tail.content = text("x".repeat(exact * 4));
+  assert.equal(f.boundary("tail").entries.length, 3);
+  assert.equal(f.turn().rewriteTokens, 8 * netSaved);
+});
+
+test("L2 reprices the remaining batch when a mismatched archive blocks one planned cut", t => {
+  const f = longRewrite(t, 3);
+  assert.equal(f.boundary("tail"), undefined);
+  const { netSaved, rewriteTokens } = f.turn();
+  const exact = 8 * netSaved - (rewriteTokens - 138076);
+  f.entries.at(-1).messages[0].content = text("x".repeat(exact * 4));
+  // All three cards together would qualify exactly. The last cannot be
+  // backed up and must stay at its original size in the suffix estimate.
+  const prior = rememberOriginal({ targetId: "resitem2", text: "different body" }, "test", f.shadow);
+  assert.equal(prior.status, "stored");
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(f.turn().reason, "cache_rewrite");
+  assert.ok(f.turn().rewriteTokens > 8 * netSaved);
+  assert.ok(f.turn().netSaved < netSaved);
+  assert.ok(f.events().some(e => e.event === "shadow" && e.result === "mismatch"));
 });
 
 test("Responses and signed items block edits across model switches but allow L1 and recall", async t => {
@@ -238,7 +323,10 @@ const fold = (id = "ritem0") => ({ action: "fold", changes: [{ start_id: id, tex
 
 test("only shown entries are authorized and two rejections silence 40 urgent steps", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
-  history(f, 10);
+  // The cap is now eight blocks. Use ten distinct turns so item8 is
+  // genuinely outside the grant, not an interior member of one long block.
+  for (let i = 0; i < 10; i++) { f.user("task" + i); f.round("item" + i); }
+  f.user("current");
   const notice = f.notice();
   assert.ok(estimateTokens(notice) <= 800);
   assert.equal(notice.match(/ritem\d+ \(/g).length, 8);
@@ -250,7 +338,7 @@ test("only shown entries are authorized and two rejections silence 40 urgent ste
     await assert.rejects(f.execute(fold("ritem8"), id), /Protected|No current/);
     f.result(id, text("rejected"), toolName);
     f.boundary(id);
-    if (!i) f.notice();
+    if (!i) assert.match(f.notice(), /ritem0/);
   }
   for (let i = 0; i < 40; i++) {
     assert.equal(f.notice(), undefined);
@@ -284,6 +372,140 @@ test("consecutive cross-turn failures have a finite cooldown, reset by success",
   assert.equal(c.foldPaused(), false);
   c.resetRejections();
   assert.equal(c.consecutive, 0);
+});
+
+function alwaysEligible() {
+  const controller = new PenroSessionController(settings(), () => {}).configure({});
+  const items = [
+    { sourceId: "old", message: { role: "assistant", content: text("old work".repeat(500)) } },
+    { sourceId: "new", message: { role: "user", content: "Continue" } },
+  ];
+  const decision = { shouldNotify: true, authorizedIds: ["rold"], authorizedWorkIds: ["rold"], authorizedSummaryIds: [] };
+  controller.policy.decide = () => ({ ...decision });
+  return { controller, items, decision };
+}
+
+test("ignored notices skip 8, 16, then 32 steps even if every step qualifies", () => {
+  const { controller: c, items, decision } = alwaysEligible();
+  const delivered = [];
+  for (let step = 0; step < 100; step++) {
+    const notice = c.notice(items);
+    assert.equal(c.notice(items), notice, "repeated context callbacks are the same request");
+    if (notice) delivered.push(step);
+    c.observe({ role: "assistant", content: [call("build" + step)] });
+    assert.equal(c.grant, undefined);
+  }
+  assert.deepEqual(delivered, [0, 9, 26, 59, 92]);
+  assert.equal(c.ignoreStreak, 5);
+  c.onUserTurn();
+  assert.equal(c.ignoreStreak, 0);
+  assert.ok(c.notice(items));
+  c.observe({ role: "assistant", content: text("Continue") });
+  assert.equal(c.ignoreStreak, 1);
+  c.onNativeCompacted();
+  assert.equal(c.ignoreStreak, 0);
+  decision.shouldNotify = false;
+  assert.equal(c.notice(items), undefined);
+  c.observe({ role: "assistant", content: [call("edit")] });
+  assert.equal(c.ignoreStreak, 0, "a suppressed notice cannot count as ignored");
+  decision.shouldNotify = true;
+  assert.ok(c.notice(items));
+});
+
+test("sustained urgent pressure leaves four quiet requests after every ignored invitation", t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  const delivered = [];
+  for (let step = 0; step < 16; step++) {
+    const notice = f.notice();
+    if (notice) {
+      assert.match(notice, /Low headroom/);
+      delivered.push(step);
+    }
+    f.round("edit" + step, text("ok"));
+    f.boundary("edit" + step);
+  }
+  assert.deepEqual(delivered, [0, 5, 10, 15]);
+  assert.doesNotMatch(JSON.stringify(f.entries), /live_compact_notice/);
+});
+
+test("a rejected fold gets one scoped follow-up, even under pressure and repeated find", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  assert.ok(f.notice());
+  f.assistant("bad", [call("bad", toolName)]);
+  await assert.rejects(f.execute(fold("runknown"), "bad"), /Unknown start_id/);
+  f.result("bad", text("rejected"), toolName);
+  f.boundary("bad");
+  const retry = f.notice();
+  assert.match(retry, /ritem0/);
+  assert.doesNotMatch(retry, /Completed ranges: .*rbad/);
+  assert.match(retry, /Protected tail: rbad/);
+  assert.equal(f.notice(), retry);
+  f.assistant("find", [call("find", toolName)]);
+  const found = await f.execute({ action: "find", queries: ["numbered"] }, "find");
+  f.result("find", found.content, toolName);
+  f.boundary("find");
+  assert.equal(f.notice(), undefined);
+  assert.equal(f.notice(), undefined);
+});
+
+test("two rejections pause the turn and retain a short cooldown across user turns", () => {
+  const { controller: c, items } = alwaysEligible();
+  c.reject("bad change");
+  c.reject("bad retry");
+  assert.ok(c.paused);
+  c.onUserTurn();
+  for (let i = 0; i < 8; i++) {
+    assert.equal(c.notice(items), undefined);
+    c.observe({});
+  }
+  assert.ok(c.notice(items));
+});
+
+test("only a confirmed fold clears ignores and starts an eight-step quiet window", () => {
+  const { controller: c, items, decision } = alwaysEligible();
+  assert.ok(c.notice(items));
+  c.observe({ content: [call("continue")] });
+  assert.equal(c.ignoreStreak, 1);
+  const proposed = { callId: "fold", plans: [{ ids: ["old"], summary: null, observation: {
+    kind: "delete", pool: "done", removedTokens: 1000, summaryTokens: 0, removedSummaryCount: 0,
+  } }] };
+  c.proposed = proposed;
+  c.reconcile(items);
+  assert.equal(c.ignoreStreak, 1);
+  assert.equal(c.postFoldUntil, 0);
+  // A new hard-window trigger may interrupt the long ordinary backoff.
+  decision.urgent = true;
+  for (let i = 0; i < 4; i++) {
+    assert.equal(c.notice(items), undefined);
+    c.observe({});
+  }
+  assert.ok(c.notice(items));
+  c.proposed = proposed;
+  c.reconcile(items.slice(1));
+  assert.equal(c.ignoreStreak, 0);
+  assert.equal(c.stats.folds, 1);
+  decision.urgent = false;
+  c.onUserTurn();
+  for (let i = 0; i < 8; i++) {
+    assert.equal(c.notice(items), undefined);
+    c.observe({});
+  }
+  assert.ok(c.notice(items));
+  c.onNativeCompacted();
+  assert.equal(c.postFoldUntil, 0);
+});
+
+test("an urgent fold remains available immediately after a confirmed commit", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f, 2);
+  assert.match(f.notice(), /ritem0\.\.ritem1/);
+  const { drafts } = await submit(f, fold().changes);
+  f.apply(drafts);
+  assert.match(f.notice(), /Low headroom/);
+  assert.match(f.notice(), /ritem1/);
+  assert.match(await f.command("status"), /L3 folds 1/);
 });
 
 test("reject bundled and stale-user calls", async t => {
@@ -361,6 +583,85 @@ test("directory follows only direct earlier stages and keeps tool pointers", () 
   assert.match(catalog, /shadow:ingress:call/);
   assert.doesNotMatch(catalog, /grandchild/);
   assert.ok(estimateTokens(inline) <= 800);
+});
+
+test("cached directory pricing keeps late links and repacks lines at each suffix", () => {
+  const target = "fold:00000000-0000-0000-0000-000000000000";
+  const repeated = { role: "assistant", content: text("logdata\n".repeat(750)) };
+  const messages = [
+    { role: "assistant", content: text("汉".repeat(1200)) },
+    ...Array(40).fill(repeated),
+    { role: "toolResult", toolCallId: "late", content: text("[shadow:ingress:late]") },
+  ];
+  const views = new Map();
+  for (const start of [0, 1, 38]) {
+    const suffix = messages.slice(start);
+    const full = directory(suffix, target);
+    assert.equal(directoryText(suffix, target, views), full.text);
+    assert.match(full.text, /shadow:ingress:late/);
+    assert.equal(full.transcript.match(/logdata/g).length, Math.min(40, 41 - start) * 750);
+    if (!start) assert.ok(full.catalog.length > full.text.length);
+  }
+});
+
+test("streaming checkpoint minima match rendered slices at every group boundary", t => {
+  let seed = 0x51a9e2;
+  const random = n => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor(seed / 2 ** 32 * n);
+  };
+  const assistant = body => ({ role: "assistant", content: text(body) });
+  const repeated = assistant("logdata\n".repeat(750));
+  const long = assistant("汉字🍵".repeat(1900));
+  const target = "fold:00000000-0000-0000-0000-000000000000";
+  let pairs = 0;
+  for (let trial = 0; trial < 3; trial++) {
+    const messages = [], offsets = [0];
+    const append = (...group) => {
+      messages.push(...group);
+      offsets.push(messages.length);
+    };
+    // Force span overflow before late links, then link-only overflow.
+    if (!trial) for (let i = 0; i < 41; i++) append(repeated);
+    while (offsets.length <= 96) {
+      const i = offsets.length;
+      const id = "tool-" + i + "|" + "a".repeat(trial ? random(45) + 1 : 160);
+      switch (trial ? random(7) : 0) {
+        case 0:
+          append({ role: "assistant", content: [call(id)] },
+            { role: "toolResult", toolCallId: id, toolName: "bash",
+              content: text(CARD_HEADER + "\n[shadow:ingress:" + id + "]\n" + "行\n".repeat(random(70))) });
+          break;
+        case 1: append(assistant("prior\n[shadow:fold:" + random(10) + "]\n<penro_directory>\n</penro_directory>")); break;
+        case 2: append(assistant("中文\n".repeat(random(600)))); break;
+        case 3: append(long); break;
+        case 4: append(repeated); break;
+        case 5: append(assistant(JSON.stringify({ nested: [i, "test", "漢字"] }))); break;
+        case 6: append(assistant("x".repeat(random(8000)))); break;
+      }
+    }
+    const batch = checkpointMinima(messages, offsets);
+    const views = new Map(), growing = [], reference = new Map();
+    for (let end = 1; end < offsets.length; end++) {
+      checkpointMinima(messages.slice(0, offsets[end]), offsets.slice(0, end + 1), views, growing);
+      for (let start = 0; start < end; start++) {
+        const slice = messages.slice(offsets[start], offsets[end]);
+        const expected = checkpointMinimum(slice, reference);
+        assert.equal(batch[start].minima[end], expected, `batch ${trial} [${start},${end})`);
+        assert.equal(growing[start].minima[end], expected, `growing ${trial} [${start},${end})`);
+        pairs++;
+      }
+    }
+    const full = directory(messages, target);
+    assert.ok(full.catalog.length > full.text.length);
+    assert.equal(batch[0].minima[96], estimateTokens("a\n[shadow:" + target + "]\n" + full.text));
+    if (!trial) {
+      assert.match(full.text, /shadow:ingress:tool-42/);
+      assert.doesNotMatch(full.text, /#L1-/);
+    }
+  }
+  assert.equal(pairs, 13968);
+  t.diagnostic(`${pairs} rendered slices checked against both batch and growing rows`);
 });
 
 test("one fold cannot cross two user tasks, even if both ends are shown", async t => {
@@ -497,7 +798,10 @@ test("single-summary shorthand keeps the canonical ID in an experimental correct
   f.assistant("000001", summary("abc"));
   f.user("current");
   f.hooks.before_agent_start({}, f.ctx);
-  assert.match(f.notice(), /x000001/);
+  const notice = f.notice();
+  assert.match(notice, /x000001/);
+  assert.match(notice, /No summary merges or deletions/);
+  assert.doesNotMatch(notice, /text:null|Merge adjacent/);
   const { drafts } = await submit(f, [{ start_id: "x000001..x000001", text: "Corrected.", correction: true }]);
   assert.match(textOf(drafts[0].replacement.content), /^Factual correction to x000001: Corrected\./);
 });
@@ -515,6 +819,69 @@ function foldFixture(allowed = ["r000001", "r000002", "r000003"]) {
   }, { preset: "latest" });
   return { groups, grant };
 }
+
+test("one completed range includes all twelve small interior groups and produces one checkpoint", () => {
+  const ids = ["d2af1413", ...Array.from({ length: 12 }, (_, i) => String(i).padStart(8, "0")), "a0753c53"];
+  const groups = groupsOf([
+    ...ids.map((sourceId, i) => ({ sourceId, message: { role: "assistant",
+      content: text(i === 0 || i === ids.length - 1 ? "a".repeat(4000) : "ok") } })),
+    { sourceId: "user", message: { role: "user", content: "Next" } },
+    { sourceId: "tail", message: { role: "assistant", content: [call("tail", toolName)] } },
+  ]);
+  const work = ids.map(id => "r" + id);
+  const grant = makeGrant(groups, {
+    authorizedIds: work, authorizedWorkIds: work, authorizedSummaryIds: [], protectedTailStartId: "rtail",
+  }, { preset: "latest" });
+  assert.match(grant.notice, /Completed ranges: rd2af1413\.\.ra0753c53 \(2012 tokens, work:/);
+  assert.match(grant.notice, /Each listed entry is a separate block\. Never span across listed entries or user\/protected turns\./);
+  assert.match(grant.notice, /Protected tail: rtail/);
+  assert.match(grant.notice, /one summary per completed block/);
+  assert.deepEqual([...grant.spans.keys()], work);
+  assert.deepEqual(grant.decision.authorizedWorkIds, work);
+  const plans = planFold(groups, grant, [{ start_id: "rd2af1413..ra0753c53", text: "Done." }]);
+  assert.equal(plans.length, 1);
+  assert.deepEqual(plans[0].ids, ids);
+  assert.equal(plans[0].observation.removedTokens, 2012);
+});
+
+test("notice filters unprofitable and over-budget blocks without granting hidden members", () => {
+  const item = (sourceId, content) => ({ sourceId, message: { role: "assistant", content } });
+  const user = sourceId => ({ sourceId, message: { role: "user", content: "Next" } });
+  const items = [item("tiny", text("tiny")), item("first", summary("abc", 1))];
+  for (let i = 0; i < 8; i++) {
+    items.push(user("u" + i), item("a" + i, text("文".repeat(200))), item("b" + i, text("字".repeat(200))));
+  }
+  items.push(item("last", summary("def")), user("current"));
+  const groups = groupsOf(items);
+  const work = groups.filter(g => g.kind === "work").map(g => g.id);
+  const summaries = ["xfirst", "xlast"];
+  const decision = { authorizedIds: [...summaries, ...work], authorizedWorkIds: work, authorizedSummaryIds: summaries };
+  const grant = makeGrant(groups, decision, { preset: "latest", fidelityContract: true });
+  assert.ok(estimateTokens(grant.notice) <= 800);
+  const blocks = grant.notice.match(/ra\d\.\.rb\d/g);
+  assert.ok(blocks.length > 0 && blocks.length < 7, "the token budget trims whole ranges before the count cap");
+  const visible = blocks.flatMap(pair => pair.split(".."));
+  // xlast saves 76 tokens while xfirst cannot pay for its checkpoint.
+  assert.doesNotMatch(grant.notice, /xfirst|rtiny/);
+  assert.match(grant.notice, /xlast \(/);
+  assert.deepEqual([...grant.spans.keys()], [...visible, "xlast"]);
+  assert.deepEqual(grant.decision.authorizedIds, ["xlast", ...visible]);
+  assert.deepEqual(grant.decision.authorizedSummaryIds, ["xlast"]);
+  assert.deepEqual(grant.decision.authorizedWorkIds, visible);
+  assert.equal(makeGrant(groups.slice(0, 1).concat(groups.at(-1)), decision, { preset: "latest" }), undefined);
+});
+
+test("a retry never bridges an interior group whose fingerprint changed", () => {
+  const { groups, grant } = foldFixture();
+  groups[1].messages[0].content = text("changed");
+  const retry = makeGrant(groups, grant.decision, { preset: "latest" }, grant);
+  assert.deepEqual([...retry.spans.keys()], ["r000001"]);
+  assert.doesNotMatch(retry.notice, /r000002|r000003/);
+  assert.match(deletionBoundaryError(grant.decision, ["r000001", "r000003"]), /work skips r000002/);
+  assert.match(deletionBoundaryError(retry.decision, ["r000001", "r000003"]), /Protected/);
+  assert.throws(() => planFold(groups, retry, [{ start_id: "r000001..r000003", text: null }]),
+    /r000002.*unauthorized.*Split around/);
+});
 
 test("fold errors identify unknown endpoints, reversed or overlapping spans, active call and invalid text", () => {
   const { groups, grant } = foldFixture();
@@ -547,17 +914,17 @@ test("shorthand is exact and never overwrites an explicit end_id", () => {
 test("shorthand enforces current grants, intermediate fingerprints, completeness and contiguous work", () => {
   const changes = [{ start_id: "r000001..r000003", text: "Done." }];
   const partial = foldFixture(["r000001", "r000003"]);
-  assert.throws(() => planFold(partial.groups, partial.grant, changes), /Protected/);
+  assert.throws(() => planFold(partial.groups, partial.grant, changes), /r000002.*unauthorized.*Split around/);
   const { groups, grant } = foldFixture();
   assert.throws(() => planFold(groups, undefined, changes), /No current fold notice/);
   assert.throws(() => planFold(groups, grant, [
     { start_id: "r000001..r000001", text: "One" }, { start_id: "r000003..r000003", text: "Three" },
   ]), /work skips/);
   groups[1].complete = false;
-  assert.throws(() => planFold(groups, grant, changes), /Protected/);
+  assert.throws(() => planFold(groups, grant, changes), /r000002.*incomplete.*Split around/);
   groups[1].complete = true;
   groups[1].messages[0].content = text("changed");
-  assert.throws(() => planFold(groups, grant, changes), /stale/);
+  assert.throws(() => planFold(groups, grant, changes), /r000002.*stale.*Split around/);
 });
 
 test("a shorthand spanning a user turn fails before any archive is written", async t => {
@@ -568,7 +935,7 @@ test("a shorthand spanning a user turn fails before any archive is written", asy
   f.round("000002");
   f.user("current");
   assert.match(f.notice(), /r000001[\s\S]*r000002/);
-  await assert.rejects(submit(f, [{ start_id: "r000001..r000002", text: null }]), /Protected/);
+  await assert.rejects(submit(f, [{ start_id: "r000001..r000002", text: null }]), /rnext.*user turn.*Split around/);
   assert.deepEqual([...shadowRecords("test", f.shadow)], []);
 });
 
@@ -583,7 +950,7 @@ test("shorthand cannot combine work and a summary even when both are listed", ()
     authorizedIds: ["r000001", "x000002"], authorizedWorkIds: ["r000001"], authorizedSummaryIds: ["x000002"],
   }, { preset: "latest" });
   assert.deepEqual([...grant.spans.keys()], ["r000001", "x000002"]);
-  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..x000002", text: null }]), /Protected/);
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..x000002", text: null }]), /x000002.*different kind.*Split around/);
 });
 
 test("pure deletion archives all messages, charges projected savings and guards only a stale threshold", async t => {
@@ -602,6 +969,10 @@ test("pure deletion archives all messages, charges projected savings and guards 
   }, f.ctx);
   assert.equal(guard("manual"), undefined);
   assert.equal(guard("overflow"), undefined);
+  assert.deepEqual(guard("threshold"), { cancel: true });
+  f.ctx.settings = { compaction: { reserveTokens: 195000 } };
+  assert.equal(guard("threshold"), undefined, "a confirmed receipt cannot override the native reserve");
+  delete f.ctx.settings;
   assert.deepEqual(guard("threshold"), { cancel: true });
   assert.equal(guard("threshold", { type: "compaction" }), undefined);
   assert.equal(guard("threshold", { message: { role: "assistant", content: [], usage: {} } }), undefined);
@@ -630,7 +1001,9 @@ test("disjoint summary merge preserves intervening checkpoint and links both ori
   for (const id of ["a", "b", "c"]) f.assistant(id, summary(id, 6000));
   f.user("current");
   const middle = structuredClone(f.entries[1]);
-  assert.match(f.notice(), /xa[\s\S]+xb[\s\S]+xc/);
+  // The notice names only the endpoints. The unselected interior checkpoint
+  // must still survive an explicit disjoint merge.
+  assert.match(f.notice(), /xa\.\.xc/);
   const { drafts, queued } = await submit(f, [
     { start_id: "xa", text: null }, { start_id: "xc", text: "Merged state" },
   ]);
@@ -641,6 +1014,23 @@ test("disjoint summary merge preserves intervening checkpoint and links both ori
   const retained = textOf(f.entries[2].messages[0].content);
   for (const target of queued) assert.ok(retained.includes(target + ":catalog"));
   assert.equal([...shadowRecords("test", f.shadow)].length, 2);
+});
+
+test("summary-only notice leaves the frozen prefix intact and invites one explicit merge", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  for (const id of ["000001", "000002", "000003"]) f.assistant(id, summary(id, 6000));
+  f.user("current");
+  const messages = f.entries.flatMap(e => e.messages);
+  const frozen = structuredClone(messages);
+  const outgoing = f.hooks.context({ messages }, f.ctx).messages;
+  assert.deepEqual(outgoing.slice(0, -1), frozen);
+  assert.equal(outgoing.at(-1).role, "user");
+  assert.match(outgoing.at(-1).content, /x000001\.\.x000003/);
+  assert.match(outgoing.at(-1).content, /Merge adjacent summaries.*one current-state summary/);
+  assert.deepEqual(f.entries.flatMap(e => e.messages), frozen);
+  const { drafts } = await submit(f, [{ start_id: "x000001..x000003", text: "Combined state." }]);
+  assert.deepEqual(drafts.map(d => d.replacement !== null), [true, false, false]);
+  assert.match(textOf(drafts[0].replacement.content), /Combined state/);
 });
 
 test("override explicitly permits a larger experimental rewrite in place", async t => {
@@ -1240,4 +1630,1579 @@ test("#161 disabled classic sessions skip L2 and memory-only controls end with t
   f.hooks.session_start({}, f.ctx);
   assert.match(await f.command("status"), /session enabled/);
   assert.ok(f.boundary("tail").entries.length);
+});
+
+// v0.3.4 Stage 2 regressions
+const contextCall = (id, args) => ({ ...call(id, toolName), arguments: args });
+
+function pressureSession(tokens, preset = "latest") {
+  const usage = { tokens, contextWindow: 200000 };
+  const ctx = { getContextUsage: () => usage };
+  const c = new PenroSessionController({ ...settings(), preset }, () => {}).configure(ctx);
+  const items = [
+    { sourceId: "old", message: { role: "assistant", content: text("old work".repeat(500)) } },
+    { sourceId: "user", message: { role: "user", content: "Continue" } },
+  ];
+  return { c, items, usage, ctx };
+}
+
+function failedFold(c, items, action, execute = false) {
+  const id = "invalid" + c.steps;
+  const args = { action, changes: [{ start_id: "rold" }] };
+  const message = { role: "assistant", content: [contextCall(id, args)] };
+  const result = { role: "toolResult", toolCallId: id, toolName, content: text("missing text"), isError: true };
+  items.push({ sourceId: id, message });
+  if (execute) assert.throws(() => c.queue(id, args.changes, items, {}), /Invalid fold summary/);
+  items.push({ sourceId: "res" + id, message: result });
+  c.observe(message, [result], undefined, id);
+}
+
+function rangeFixture(messages, options = {}, log) {
+  const groups = groupsOf([
+    ...messages.map((message, i) => ({ sourceId: String(i + 1).padStart(6, "0"), message })),
+    { sourceId: "current", message: { role: "user", content: "Next" } },
+    { sourceId: "tool", message: { role: "assistant", content: [call("tool", toolName)] } },
+  ]);
+  const eligible = groups.filter(g => g.complete);
+  const grant = makeGrant(groups, {
+    authorizedIds: eligible.map(g => g.id),
+    authorizedWorkIds: eligible.filter(g => g.kind === "work").map(g => g.id),
+    authorizedSummaryIds: eligible.filter(g => g.kind === "summary").map(g => g.id),
+    ...options,
+  }, { preset: "experimental", fidelityContract: true }, undefined, log);
+  return { groups, grant };
+}
+
+test("P0-1 a short length stop cannot cancel threshold compaction over system sections or tools", t => {
+  const f = setup(t);
+  const system = { role: "system", content: "base" };
+  f.entries.push({ sourceEntry: { id: "system" }, messages: [system] });
+  f.assistant("empty", [], { stopReason: "length" });
+  const check = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [] }, f.ctx);
+  assert.deepEqual(check(), { cancel: true });
+  system.sections = { first: "s".repeat(4 * 100000), removed: null, second: "s".repeat(4 * 86147) };
+  assert.equal(check(), undefined, "186148 tokens with nonempty content and sections");
+  delete system.sections;
+  system.content = text("base");
+  const tool = { name: "lookup", description: "", parameters: { type: "object" } };
+  system.toolsAdded = [tool];
+  tool.description = "t".repeat(4 * 186168 - JSON.stringify(system.toolsAdded).length);
+  assert.equal(check(), undefined, "186169 tokens with nonempty content and tools");
+  system.content = text("c".repeat(4 * 62000));
+  system.sections = { instructions: "s".repeat(4 * 62000) };
+  tool.description = "t".repeat(4 * 62000);
+  assert.equal(check(), undefined, "all three contributions are required");
+});
+
+test("P0-C retained user, custom and toolResult images prevent phantom length cancellation", t => {
+  const f = setup(t);
+  const system = { role: "system", content: "s".repeat(160000 * 4) };
+  const message = { role: "user", content: [] };
+  f.entries.push({ sourceEntry: { id: "system" }, messages: [system] },
+    { sourceEntry: { id: "images" }, messages: [message] });
+  f.assistant("empty", [], { stopReason: "length" });
+  const check = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [] }, f.ctx);
+  const png = { type: "image", mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
+  for (const role of ["user", "custom", "toolResult"]) {
+    message.role = role;
+    message.content = [];
+    assert.deepEqual(check(), { cancel: true }, role);
+    message.content = Array(20).fill(png);
+    assert.equal(check(), undefined, role);
+    // The room cutoff is 162000. One image plus four text chars costs exactly 1201.
+    const mixed = { role, content: [...text("abc"), { ...png, data: png.data.repeat(100) }, ...text("d")] };
+    const room = n => hasRoom([{ role: "system", content: "s".repeat(n * 4) }, mixed], 200000);
+    assert.equal(room(160798), true, role);
+    assert.equal(room(160799), false, role);
+  }
+});
+
+test("P0-C never cancels at either exact room limit, including the rounded 85% cutoff", () => {
+  const room = (tokens, reserve) => hasRoom([{ role: "system", content: "s".repeat((tokens - 2621) * 4) }], 32768, reserve);
+  assert.equal(room(16383), true);
+  assert.equal(room(16384), false);
+  assert.equal(room(27851, 0), true);
+  assert.equal(room(27852, 0), false);
+});
+
+test("P0-C small-window length stop respects Pi reserve after a model switch", t => {
+  const f = setup(t);
+  f.user("old");
+  f.entries[0].messages[0].content = "u".repeat(1500 * 4);
+  f.assistant("answer", text("a".repeat(1500 * 4)));
+  f.user("current");
+  f.entries[2].messages[0].content = [...text("q".repeat(19000 * 4)), { type: "image", mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }];
+  f.assistant("short", [], { stopReason: "length" });
+  const check = preparation => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [], preparation }, f.ctx);
+  assert.deepEqual(check(), { cancel: true });
+  f.ctx.model = { provider: "test", id: "small", contextWindow: 32768 };
+  f.ctx.getContextUsage = () => ({ tokens: 23200, contextWindow: 32768 });
+  f.hooks.model_select({ model: f.ctx.model }, f.ctx);
+  assert.equal(check(), undefined);
+  f.ctx.settings = { compaction: { reserveTokens: 4096 } };
+  assert.deepEqual(check(), { cancel: true });
+  assert.equal(check({ settings: { reserveTokens: 16384 } }), undefined);
+  f.ctx.settings.compaction.modelOverrides = { "test/small": { reserveTokens: 16384 } };
+  assert.equal(check(), undefined);
+  assert.deepEqual(check({ settings: { reserveTokens: 4096 } }), { cancel: true });
+});
+
+const MiB = 1024 * 1024;
+function sizedWork(mib, tokens, prefix = "") {
+  const message = { role: "assistant", content: text(prefix + "w".repeat((tokens - estimateTokens(prefix)) * 4)), metadata: "" };
+  message.metadata = "m".repeat(mib * MiB - Buffer.byteLength(JSON.stringify([message])));
+  return message;
+}
+
+test("P0-A a 9 MiB newest active group still protects the tail at 175949", () => {
+  const { c, items } = pressureSession(175949);
+  items.shift();
+  items.push({ sourceId: "older", message: sizedWork(1, 104000) },
+    { sourceId: "huge", message: sizedWork(9, 71947) });
+  const groups = groupsOf(items);
+  assert.equal(groups.reduce((sum, g) => sum + g.tokens, 0), 175949);
+  assert.equal(groups.at(-1).archiveBytes, 9 * MiB);
+  const d = new PolicyController(c.policy.cfg).decide(groups, c.latest);
+  assert.equal(d.protectedTailStartId, "rhuge");
+  assert.equal(d.protectedTokens, 71947);
+  assert.equal(d.activeOlderTokens, 104000);
+  assert.equal(d.removableTokens, 104000);
+  assert.deepEqual(d.candidateIds, ["rolder"]);
+  assert.deepEqual(d.authorizedWorkIds, ["rolder"]);
+  assert.equal(d.mode, "urgent");
+  const notice = c.notice(items);
+  assert.match(notice, /Completed ranges: rolder \(104000 tokens, work/);
+  assert.match(notice, /Protected tail: rhuge/);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rolder"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rolder", text: "Done" }])[0].ids, ["older"]);
+});
+
+function separatedWork(bTokens) {
+  const { c, items } = pressureSession(198000);
+  items.shift();
+  items.unshift({ sourceId: "a", message: { role: "assistant", content: text("a".repeat(320 * 4)) } },
+    { sourceId: "huge", message: sizedWork(9, 1000) },
+    { sourceId: "b", message: { role: "assistant", content: text("b".repeat(bTokens * 4)) } });
+  c.postFoldUntil = 8;
+  c.exchangeTokens = 150;
+  return { c, items, groups: groupsOf(items) };
+}
+
+test("P0-B emergency relief cannot add 320-token blocks across an unarchivable gap", () => {
+  const { c, items, groups } = separatedWork(320);
+  assert.deepEqual(groups.slice(0, 3).map(g => g.archivable), [true, false, true]);
+  assert.equal(groups[1].archiveBytes, 9 * MiB);
+  const urgent = new PolicyController(c.policy.cfg).decide(groups, c.latest);
+  assert.equal(urgent.removableTokens, 320);
+  assert.deepEqual(urgent.authorizedWorkIds, ["ra"]);
+  const ids = ["ra", "rb"];
+  const decision = { authorizedIds: ids, authorizedWorkIds: ids, authorizedSummaryIds: [] };
+  const grant = makeGrant(groups, decision, c.tier);
+  assert.deepEqual(grant.decision.order.work, ["ra", "rhuge", "rb"]);
+  assert.match(deletionBoundaryError({ ...decision, order: grant.decision.order }, ids), /work skips rhuge after ra/);
+  const one = grant.ranges[0];
+  const saving = one.tokens - Math.max(one.minimum, c.policy.est.expectedSummaryOut(one.tokens));
+  assert.equal(2 * saving - c.exchangeTokens, 382);
+  assert.ok(saving - c.exchangeTokens < 256);
+  assert.equal(c.notice(items), undefined);
+  assert.equal(c.grant, undefined);
+  assert.equal(grant.decision.authorizedWorkIds.length, 1);
+  assert.throws(() => planFold(groups, grant, ids.map(start_id => ({ start_id, text: "a" }))), /unauthorized/);
+});
+
+test("P0-B emergency relief selects the profitable side after an oversized barrier", () => {
+  const { c, items, groups } = separatedWork(1000);
+  const notice = c.notice(items);
+  assert.match(notice, /Completed ranges: rb \(1000 tokens, work/);
+  assert.doesNotMatch(notice, /ra \(|rhuge/);
+  assert.equal(c.grant.bypass, true);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rb"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rb", text: "Done" }])[0].ids, ["b"]);
+});
+
+test("P0-A / P0-B emergency relaxation keeps active recency across an interior barrier", () => {
+  const { c, items } = separatedWork(1000);
+  items.unshift(items.pop());
+  items.push({ sourceId: "tail", message: { role: "assistant", content: text("latest") } });
+  const groups = groupsOf(items);
+  const d = new PolicyController(c.policy.cfg).decide(groups, c.latest);
+  assert.ok(d.urgent && d.emergencyTailRelaxed);
+  assert.deepEqual(d.inventory.activeWorkNodes.map(g => g.id), ["ra", "rhuge", "rb", "rtail"]);
+  assert.equal(d.protectedTailStartId, "rtail");
+  assert.equal(d.removableTokens, 1000);
+  assert.deepEqual(d.authorizedWorkIds, ["rb"]);
+  assert.match(c.notice(items), /Protected tail: rtail/);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rb"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rb", text: "Done" }])[0].ids, ["b"]);
+});
+
+const workItem = (sourceId, tokens) => ({
+  sourceId, message: { role: "assistant", content: text("w".repeat(tokens * 4)) },
+});
+
+test("P0-B at 172800 the 1840-token offer before a barrier cannot stop relaxation at B", () => {
+  const { c, items } = pressureSession(172800);
+  c.postFoldUntil = 8;
+  c.exchangeTokens = 1700;
+  items.splice(0, 1, workItem("A", 2000), { sourceId: "huge", message: sizedWork(9, 1000) });
+  items.push(workItem("B", 1000), workItem("C", 5000), workItem("tail", 100));
+  const groups = groupsOf(items);
+  assert.equal(planUrgentWork(groups, [groups[0], groups[3]], c.policy.est).relief, 1840);
+  assert.match(c.notice(items), /Completed ranges: rB\.\.rC \(6000 tokens, work/);
+  assert.equal(c.grant.bypass, true);
+  assert.equal(c.grant.relief, 5520);
+  assert.equal(c.grant.decision.protectedTailStartId, "rtail");
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rB", "rC"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rB", end_id: "rC", text: "Done" }])[0].ids, ["B", "C"]);
+});
+
+test("P1 at 172800 eight 300-token bash pairs split by successful finds cannot stop active relaxation", () => {
+  const { c, items } = pressureSession(172800);
+  items.shift();
+  for (let i = 0; i < 8; i++) {
+    const id = "bash" + i, find = "find" + i;
+    const command = call(id);
+    const remaining = 300 - estimateTokens(JSON.stringify(command));
+    items.push({ sourceId: id, message: { role: "assistant", content: [command] } },
+      { sourceId: "res" + id, message: { role: "toolResult", toolName: "bash", toolCallId: id,
+        content: text("w".repeat(remaining * 4)), isError: false } },
+      { sourceId: find, message: { role: "assistant", content: [contextCall(find, { action: "find", queries: ["old"] })] } },
+      { sourceId: "res" + find, message: { role: "toolResult", toolName, toolCallId: find, content: text("matches"), isError: false } });
+  }
+  items.push(workItem("eligible", 5000), workItem("tail", 100));
+  const groups = groupsOf(items);
+  const fragments = groups.filter(g => g.id.startsWith("rbash"));
+  assert.deepEqual(fragments.map(g => g.tokens), Array(8).fill(300));
+  assert.equal(groups.filter(g => g.complete && g.maintenance).length, 8);
+  assert.equal(planUrgentWork(groups, fragments, c.policy.est).relief, 0);
+  assert.match(c.notice(items), /Completed ranges: religible \(5000 tokens, work/);
+  assert.equal(c.grant.relief, 4600);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["religible"]);
+  assert.equal(c.grant.decision.protectedTailStartId, "rtail");
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "religible", text: "Done" }])[0].ids, ["eligible"]);
+});
+
+function summaryItem(sourceId, tokens) {
+  const marker = summary(sourceId, 0)[0].text;
+  return { sourceId, message: { role: "assistant", content: text(marker.padStart(tokens * 4, "s")) } };
+}
+
+function summaryPair(barrier) {
+  if (!barrier) return [summaryItem("aaa", 1100), summaryItem("bbb", 1100)];
+  const huge = summaryItem("bad", 2200);
+  huge.message.metadata = "";
+  huge.message.metadata = "m".repeat(9 * MiB - Buffer.byteLength(JSON.stringify([huge.message])));
+  return [summaryItem("aaa", 2200), huge, summaryItem("bbb", 2200)];
+}
+
+function postFoldSession(exchangeTokens = 1700) {
+  const session = pressureSession(172800);
+  session.items.shift();
+  session.c.postFoldUntil = 8;
+  session.c.exchangeTokens = exchangeTokens;
+  return session;
+}
+
+function assertGrantBlocks(groups, grant, blocks) {
+  const ids = blocks.flat();
+  assert.deepEqual([...grant.spans.keys()], ids);
+  assert.deepEqual(grant.decision.authorizedWorkIds, ids.filter(id => id.startsWith("r")));
+  assert.deepEqual(grant.decision.authorizedSummaryIds, ids.filter(id => id.startsWith("x")));
+  assert.deepEqual([...grant.blocks.values()], blocks.flatMap((ids, i) => ids.map(() => i)));
+  const plans = planFold(groups, grant, blocks.map(ids => ({ start_id: ids[0], end_id: ids.at(-1), text: "a" })));
+  assert.deepEqual(plans.map(plan => plan.groupIds), blocks);
+  assert.deepEqual(plans.map(plan => plan.observation.summaryTokens), grant.ranges.map(r => r.minimum));
+  assert.deepEqual(foldDrafts(plans, groups).map(draft => draft.targetId), ids.map(id => id.slice(1)));
+}
+
+test("P0-B equal two-archive covers choose 1960 relief over 1931 at a 1956 minimum", () => {
+  const { c, items } = postFoldSession(1700);
+  items.push(...[1000, 810, 320].map((tokens, i) => ({ sourceId: "ABC"[i], message: sizedWork(3, tokens) })),
+    workItem("tail", 100));
+  const groups = groupsOf(items);
+  assert.equal(planUrgentWork(groups, groups.slice(1, 4), c.policy.est).relief, 1960);
+  assert.ok(c.notice(items));
+  assert.equal(c.grant.relief, 1960);
+  assertGrantBlocks(groups, c.grant, [["rA"], ["rB", "rC"]]);
+});
+
+function cjkWork(sourceId, tokens, k) {
+  const prefix = "汉".repeat(k);
+  return { sourceId, message: { role: "assistant", content: text(prefix + "w".repeat((tokens - estimateTokens(prefix)) * 4)) } };
+}
+
+// Six independent turns leave a tight budget for the first run. Verify both
+// the urgent offer and the executable grant before any active work is taken.
+function assertTightNotice(t, run, runBlocks, { active, cueLength, relief, noticeTokens }) {
+  const completed = [...run], blocks = [...runBlocks];
+  for (let i = 0; i < 6; i++) {
+    completed.push({ sourceId: "bbbb000" + i, message: { role: "user", content: "Next" } },
+      cjkWork("cccc000" + i, 320, cueLength));
+    blocks.push(["rcccc000" + i]);
+  }
+  return assertCompletedNotice(t, completed, blocks, { active, relief, noticeTokens });
+}
+
+function assertCompletedNotice(t, completed, blocks, { active, relief, noticeTokens }) {
+  const { c, items } = postFoldSession(3200);
+  items[0].sourceId = "dddd0000";
+  items.unshift(...completed);
+  if (active) items.push(workItem("ffff0000", 5000));
+  items.push(workItem("eeee0000", 100));
+  const groups = groupsOf(items);
+  const work = groups.slice(0, completed.length).filter(g => g.kind === "work");
+  const decide = t.mock.method(c.policy, "decide");
+  const notice = c.notice(items);
+  const { arguments: args, result } = decide.mock.calls[0];
+  assert.equal(args[1], 172800);
+  assert.equal(args[2].minimumRelief, 3456);
+  assert.equal(result.emergencyTailRelaxed, false);
+  assert.equal(result.protectedTailStartId, active ? "rffff0000" : "reeee0000");
+  assert.ok(!result.authorizedIds.includes("rffff0000"));
+  assert.equal(planUrgentWork(groups, work, c.policy.est).relief, relief);
+  assert.equal(estimateTokens(notice), noticeTokens);
+  assert.equal(c.grant.relief, relief);
+  assertGrantBlocks(groups, c.grant, typeof blocks === "function" ? blocks(c.grant) : blocks);
+  if (active) assert.throws(() => planFold(groups, c.grant, [{ start_id: "rffff0000", text: "a" }]), /unauthorized/);
+  return { work, notice, grant: c.grant, groups, est: c.policy.est };
+}
+
+for (const active of [false, true]) {
+  test("P0-B1 equal entry costs retain the suffix with a smaller directory, active=" + active, t => {
+    const completed = ["w", "w", "w\n".repeat(993)].map((body, i) => ({
+      sourceId: "aaaa000" + (i + 1), message: { role: "assistant", content: text(body) },
+    }));
+    completed.push({ sourceId: "bbbb0000", message: { role: "user", content: "Next" } }, workItem("cccc0000", 3280));
+    const { grant, notice, work } = assertCompletedNotice(t, completed, [["raaaa0002", "raaaa0003"], ["rcccc0000"]],
+      { active, relief: 3461, noticeTokens: 168 });
+    assert.deepEqual(work.map(g => g.tokens), [1, 1, 497, 3280]);
+    assert.match(notice, /raaaa0002\.\.raaaa0003 \(498 tokens, work: w\)/);
+    assert.equal(grant.ranges[0].minimum, 55);
+    const target = "fold:00000000-0000-0000-0000-000000000000";
+    const index = directory(work.slice(0, 3).flatMap(g => g.messages), target).text;
+    assert.equal(estimateTokens("a\n[shadow:" + target + "]\n" + index), 73);
+    for (const entry of ["raaaa0001..raaaa0003 (499 tokens, work: w)", "raaaa0002..raaaa0003 (498 tokens, work: w)"]) {
+      assert.equal(tokenQuarters(entry), 42);
+    }
+  });
+
+  for (const [k, noticeTokens] of [[14, 799], [15, 800]]) {
+    test("P0-B2 trailing prefix fits " + noticeTokens + " tokens, active=" + active, t => {
+      const completed = [], blocks = [];
+      for (let i = 0; i < 6; i++) {
+        completed.push(cjkWork("cccc000" + i, 320, 64), { sourceId: "bbbb000" + i, message: { role: "user", content: "Next" } });
+        blocks.push(["rcccc000" + i]);
+      }
+      completed.push(cjkWork("aaaa0001", 2099, k), cjkWork("aaaa0002", 100, k));
+      blocks.push(["raaaa0001"]);
+      const { notice } = assertCompletedNotice(t, completed, blocks, { active, relief: 3527, noticeTokens });
+      assert.match(notice, /raaaa0001 \(2099 tokens/);
+      assert.doesNotMatch(notice, /raaaa0002/);
+    });
+  }
+
+  test("P0-B retain the 778-token A..B / C partition " + (active ? "before relaxing the active tail" : "at 3456 required relief"), t => {
+    const completed = [
+      { sourceId: "aaaa0001", message: sizedWork(3, 1000) },
+      { sourceId: "aaaa0002", message: sizedWork(3, 810, "汉".repeat(64)) },
+      { sourceId: "aaaa0003", message: sizedWork(3, 320) },
+    ];
+    const blocks = [["raaaa0001", "raaaa0002"], ["raaaa0003"]];
+    const { work } = assertTightNotice(t, completed, blocks, { active, cueLength: 60, relief: 3527, noticeTokens: 778 });
+    assert.deepEqual(work.slice(0, 3).map(g => g.archiveBytes), Array(3).fill(3 * MiB));
+    assert.deepEqual(work.map(g => g.tokens), [1000, 810, 320, ...Array(6).fill(320)]);
+  });
+
+  for (const [k, noticeTokens, fullTokens] of [[14, 799, 801], [15, 800, 803]]) {
+    test("P0-B equal-title singleton fits " + noticeTokens + " tokens, active=" + active, t => {
+      const completed = [cjkWork("aaaa0001", 100, k), cjkWork("aaaa0002", 2099, k)];
+      const { work, notice } = assertTightNotice(t, completed, [["raaaa0002"]],
+        { active, cueLength: 64, relief: 3527, noticeTokens });
+      assert.deepEqual(work.map(g => g.tokens), [100, 2099, ...Array(6).fill(320)]);
+      assert.match(notice, /Completed ranges: raaaa0002 \(2099 tokens/);
+      const untrimmed = notice.replace("raaaa0002 (2099", "raaaa0001..raaaa0002 (2199");
+      assert.equal(estimateTokens(untrimmed), fullTokens);
+    });
+  }
+}
+
+test("P0-B 97 groups retain A / B..C with 94 tiny groups before the costly C cue", t => {
+  const tiny = Array.from({ length: 94 }, (_, i) => ({
+    sourceId: i.toString(16).padStart(8, "0"), message: { role: "assistant", content: text("ok") },
+  }));
+  const completed = [
+    { sourceId: "aaaa0001", message: sizedWork(3, 1000) },
+    { sourceId: "aaaa0002", message: sizedWork(3, 810) },
+    ...tiny,
+    { sourceId: "aaaa0003", message: sizedWork(3, 320, "汉".repeat(64)) },
+  ];
+  const blocks = [["raaaa0001"], ["raaaa0002", ...tiny.map(item => "r" + item.sourceId), "raaaa0003"]];
+  const { work } = assertTightNotice(t, completed, blocks, { active: true, cueLength: 60, relief: 3642, noticeTokens: 778 });
+  assert.deepEqual([work[0], work[1], work[96]].map(g => g.archiveBytes), Array(3).fill(3 * MiB));
+});
+
+test("P0-B2 a standalone interior can win but cannot skip either neighbor when joining turns", () => {
+  // Only the middle pair fits a single directory span with 498 tokens.
+  const run = ["w", "w", "w\n".repeat(993), "w\n".repeat(4)].map((body, i) => ({
+    sourceId: "aaaa000" + i, message: { role: "assistant", content: text(body) },
+  }));
+  const ids = run.map(item => "r" + item.sourceId);
+  for (const around of [false, true]) {
+    const { c, items } = postFoldSession(150);
+    const user = sourceId => ({ sourceId, message: { role: "user", content: "Next" } });
+    items.unshift(...(around ? [workItem("left", 1000), user("first"), ...run, user("last"), workItem("right", 1000)] : run));
+    items.push(workItem("tail", 100));
+    assert.ok(c.notice(items));
+    assert.equal(c.grant.relief, around ? 2267 : 443);
+    assertGrantBlocks(groupsOf(items), c.grant, around ? [["rleft"], ids, ["rright"]] : [ids.slice(1, 3)]);
+  }
+});
+
+function interiorLogs(lengths = [1, 1, 27, ...Array(20).fill(46), 1, 1]) {
+  return lengths.map((n, i) => ({
+    sourceId: i.toString(16).padStart(8, "0"), message: { role: "assistant", content: text("w\n".repeat(n)) },
+  }));
+}
+
+for (const cached of [true, false]) {
+  test("P0-B 25-group interior plus summaries preserves the active tail, cached=" + cached, t => {
+    const { c, items } = postFoldSession(3200);
+    if (!cached) c.policy.cfg.planUrgentWork = (groups, work, est, summaries, tier) =>
+      planUrgentWork(groups, work, est, summaries, tier);
+    const logs = interiorLogs();
+    items[0].sourceId = "dddd0000";
+    items.unshift(summaryItem("aaaa0001", 2534), summaryItem("aaaa0002", 2534), ...logs);
+    items.push(workItem("ffff0000", 5000), workItem("eeee0000", 100));
+    const decide = t.mock.method(c.policy, "decide");
+    const notice = c.notice(items);
+    const { arguments: args, result } = decide.mock.calls[0];
+    assert.equal(args[2].minimumRelief, 3456);
+    assert.equal(result.emergencyTailRelaxed, false);
+    assert.equal(result.protectedTailStartId, "rffff0000");
+    assert.equal(c.grant.decision.protectedTailStartId, "rffff0000");
+    assert.equal(c.grant.relief, 3460);
+    assert.equal(estimateTokens(notice), 237);
+    assert.match(notice, /r00000002\.\.r00000016 /);
+    assert.equal(c.grant.spans.size, 23);
+    assertGrantBlocks(groupsOf(items), c.grant, [["xaaaa0001", "xaaaa0002"], logs.slice(2, -2).map(x => "r" + x.sourceId)]);
+  });
+
+  test("P0-B 25-group standalone interior clears a 410-token minimum, cached=" + cached, t => {
+    const { c, items } = postFoldSession(154);
+    if (!cached) c.policy.cfg.planUrgentWork = (groups, work, est, summaries, tier) =>
+      planUrgentWork(groups, work, est, summaries, tier);
+    const logs = interiorLogs();
+    items[0].sourceId = "dddd0000";
+    items.unshift(...logs);
+    items.push(workItem("eeee0000", 100));
+    const decide = t.mock.method(c.policy, "decide");
+    const notice = c.notice(items);
+    assert.equal(decide.mock.calls[0].arguments[2].minimumRelief, 410);
+    assert.match(notice, /r00000002\.\.r00000016 /);
+    assert.equal(c.grant.relief, 419);
+    assertGrantBlocks(groupsOf(items), c.grant, [logs.slice(2, -2).map(x => "r" + x.sourceId)]);
+  });
+}
+
+test("single archive trims both tiny edges at 96 groups and just beyond the exact bound", () => {
+  for (const n of [96, 97]) {
+    const { c, items } = postFoldSession(50);
+    // The middle n-4 groups occupy 2000 or 1999 span tokens. Even one
+    // extra seven-token group costs another directory entry.
+    const middle = n - 4;
+    const lengths = [1, 1, Math.floor((2000 - 5 * middle) / 2) - 8 * (middle - 1),
+      ...Array(middle - 1).fill(8), 1, 1];
+    const logs = interiorLogs(lengths);
+    items.unshift(...logs);
+    items.push(workItem("eeee0000", 100));
+    assert.ok(c.notice(items));
+    assertGrantBlocks(groupsOf(items), c.grant, [logs.slice(2, -2).map(x => "r" + x.sourceId)]);
+  }
+});
+
+function splitFixture(n) {
+  const tiny = n - 6;
+  const weights = [100, 100, 1700 - Math.floor(tiny / 2), ...Array(tiny).fill(1),
+    1700 - Math.ceil(tiny / 2), 100, 100];
+  return weights.map((tokens, i) => {
+    // Whitespace keeps every cue identical, even for one-token groups.
+    const body = n === 6 ? "w".repeat(tokens * 4) : "w" + " ".repeat(tokens * 4 - 1);
+    const message = i === 0 || i === n - 1 ? sizedWork(4, tokens, body) : { role: "assistant", content: text(body) };
+    return { sourceId: i.toString(16).padStart(8, "0"), message };
+  });
+}
+
+for (const n of [6, 96, 97, 200, 500]) {
+  for (const active of [false, true]) {
+    test(`P0-B3 profitable interior split across ${n} groups, active=${active}`, t => {
+      const completed = splitFixture(n);
+      const ids = completed.map(item => "r" + item.sourceId);
+      const { groups, work, est } = assertCompletedNotice(t, completed, grant => {
+        assert.equal(grant.ranges.length, 2);
+        const cut = [...grant.blocks.values()].indexOf(1);
+        if (n === 6) assert.equal(cut, 3);
+        for (const part of [completed.slice(0, cut), completed.slice(cut)]) {
+          const bytes = Buffer.byteLength(JSON.stringify(part.map(item => item.message)));
+          if (n === 6) assert.equal(bytes, 4201622);
+          assert.ok(bytes <= 8 * MiB);
+        }
+        return [ids.slice(0, cut), ids.slice(cut)];
+      }, { active, relief: 3496, noticeTokens: n === 6 ? 187 : 156 });
+      assert.deepEqual([work[0].archiveBytes, work.at(-1).archiveBytes], [4 * MiB, 4 * MiB]);
+      if (active) {
+        const samples = [];
+        for (let i = 0; i < 5; i++) {
+          const start = performance.now();
+          const offer = planUrgentWork(groups, work, est);
+          samples.push(performance.now() - start);
+          assert.equal(offer.relief, 3496);
+        }
+        const median = samples.sort((a, b) => a - b)[2];
+        t.diagnostic(`${n} groups planned in ${median.toFixed(2)} ms median`);
+        assert.ok(median < 25, "expected <25 ms, got " + median);
+      }
+    });
+  }
+}
+
+test("P1 emergency expansion prices an unchanged completed run once across 101 offers", t => {
+  const samples = [];
+  for (let i = 0; i < 3; i++) {
+    const { c, items } = postFoldSession(30000);
+    items.unshift({ sourceId: "done", message: { role: "assistant", content: text("w\n".repeat(60000)) } });
+    items.push(...Array.from({ length: 100 }, (_, j) => workItem("active" + j, 1)), workItem("tail", 100));
+    const offer = t.mock.method(c.policy.cfg, "planUrgentWork");
+    const price = t.mock.method(c.policy.est, "expectedSummaryOut");
+    const start = performance.now();
+    assert.equal(c.notice(items), undefined);
+    samples.push(performance.now() - start);
+    assert.equal(offer.mock.callCount(), 101);
+    assert.ok(offer.mock.calls.every(call => call.result.relief === 27600));
+    // Once for policy rent and once for the actual full-range checkpoint.
+    assert.equal(price.mock.calls.filter(call => call.arguments[0] === 30000).length, 2);
+  }
+  const median = samples.sort((a, b) => a - b)[1];
+  t.diagnostic(`101 offers in ${median.toFixed(2)} ms median per notice`);
+  assert.ok(median < 100, "expected <100 ms, got " + median);
+});
+
+test("P1 growing work and mixed summary offers match fresh planning at every protected boundary", () => {
+  const { c, items } = postFoldSession(3200);
+  items.unshift(...summaryPair(false), workItem("done", 600));
+  items.push(...Array.from({ length: 28 }, (_, j) => workItem("active" + j, 24)),
+    workItem("profitable", 5000), workItem("tail", 100));
+  let mixed = 0;
+  c.policy.cfg.planUrgentWork = (groups, work, est, summaries, tier, memo) => {
+    const cached = planUrgentWork(groups, work, est, summaries, tier, memo);
+    assert.deepEqual(cached, planUrgentWork(groups, work, est, summaries, tier));
+    if (work.length && summaries.length) mixed++;
+    return cached;
+  };
+  assert.ok(c.notice(items));
+  assert.ok(mixed > 1);
+  assert.equal(c.grant.decision.protectedTailStartId, "rtail");
+});
+
+test("cached interior windows respect a shorter offer and subsequent expansion", () => {
+  const { c, items } = postFoldSession();
+  items.push(...Array.from({ length: 98 }, (_, i) => workItem("active" + i, 500)));
+  const groups = groupsOf(items), memo = { runs: new Map(), views: new Map() };
+  for (const end of [2, 48, 96, 25, 3, 70, 96, 97, 70]) {
+    const work = groups.slice(1, end + 1);
+    const cached = planUrgentWork(groups, work, c.policy.est, [], c.tier, memo);
+    assert.deepEqual(cached, planUrgentWork(groups, work, c.policy.est, [], c.tier));
+    assert.deepEqual(cached.work, work);
+  }
+});
+
+test("single archive prices all 4656 distinct intervals through 96 groups", () => {
+  // Every group is profitable alone. Prefix sums have unique differences:
+  // length fixes the 10000s component and the remainder identifies start.
+  const logs = Array.from({ length: 96 }, (_, i) => workItem(i.toString(16).padStart(8, "0"), 10000 + i));
+  const groups = groupsOf(logs);
+  const expected = new Set();
+  for (let start = 0; start < groups.length; start++) {
+    let tokens = 0;
+    for (let end = start; end < groups.length; end++) expected.add(tokens += groups[end].tokens);
+  }
+  assert.equal(expected.size, 4656);
+  const est = { expectedSummaryOut(tokens) {
+    assert.ok(expected.delete(tokens), "unexpected or repeated interval with " + tokens + " tokens");
+    return 0;
+  } };
+  planUrgentWork(groups, groups, est);
+  assert.equal(expected.size, 0);
+});
+
+test("P1 plan 96 adjacent log groups in one archive", t => {
+  const { c, items } = postFoldSession();
+  items.unshift(...Array.from({ length: 96 }, (_, i) => ({
+    sourceId: i.toString(16).padStart(8, "0"), message: { role: "assistant", content: text("logdata\n".repeat(750)) },
+  })));
+  items.push(workItem("eeee0000", 100));
+  const start = performance.now();
+  const notice = c.notice(items);
+  const elapsed = performance.now() - start;
+  const groups = groupsOf(items), work = groups.slice(0, 96);
+  const samples = [];
+  for (let i = 0; i < 7; i++) {
+    const start = performance.now();
+    const offer = planUrgentWork(groups, work, c.policy.est);
+    samples.push(performance.now() - start);
+    assert.equal(offer.relief, 139500);
+  }
+  const median = samples.sort((a, b) => a - b)[3];
+  t.diagnostic(`96 groups: single-archive plan ${median.toFixed(2)} ms median, notice ${elapsed.toFixed(2)} ms`);
+  assert.ok(median < 25, "expected <25 ms, got " + median);
+  assert.ok(notice);
+  assert.equal(c.grant.ranges.length, 1);
+  assert.equal(c.grant.spans.size, 96);
+  assert.equal(c.grant.relief, 139500);
+  assert.ok(elapsed < 150, `expected <150 ms, got ${elapsed.toFixed(2)} ms`);
+});
+
+test("P1 two-archive log planning has no cliff between 96 and 97 groups", t => {
+  const log = "logdata\n".repeat(750);
+  const times = [];
+  for (const n of [96, 97]) {
+    const { c, items } = postFoldSession();
+    items.unshift(...Array.from({ length: n }, (_, i) => ({
+      sourceId: i.toString(16).padStart(8, "0"),
+      message: i === 0 || i === n - 1 ? sizedWork(4, 1500, log) : { role: "assistant", content: text(log) },
+    })));
+    items.push(workItem("eeee0000", 100));
+    const groups = groupsOf(items);
+    const work = groups.slice(0, n);
+    assert.equal(work[0].archiveBytes, 4 * MiB);
+    assert.equal(work.at(-1).archiveBytes, 4 * MiB);
+    const samples = [];
+    for (let i = 0; i < 3; i++) {
+      const start = performance.now();
+      const offer = planUrgentWork(groups, work, c.policy.est);
+      samples.push(performance.now() - start);
+      assert.equal(offer.work.length, n);
+    }
+    const median = samples.sort((a, b) => a - b)[1];
+    times.push(median);
+    const start = performance.now();
+    const notice = c.notice(items);
+    const elapsed = performance.now() - start;
+    t.diagnostic(`${n} groups: plan ${median.toFixed(2)} ms median, notice ${elapsed.toFixed(2)} ms`);
+    assert.ok(notice);
+    assert.equal(c.grant.ranges.length, 2);
+    assert.equal(c.grant.spans.size, n);
+  }
+  assert.ok(Math.max(...times) < 25, "expected both plans under 25 ms: " + times);
+  // Allow a small absolute margin for timer noise on sub-millisecond plans.
+  assert.ok(Math.max(...times) < 3 * Math.min(...times) + 2, "planning cliff: " + times);
+});
+
+test("P0-B trim a leading CJK cue to fit 2516 relief in the notice at a 2456 minimum", () => {
+  const { c, items } = postFoldSession(2200);
+  const cjk = (sourceId, tokens) => ({ sourceId, message: { role: "assistant",
+    content: text("汉".repeat(64) + "w".repeat((tokens - 96) * 4)) } });
+  const turns = [cjk("A", 100), workItem("B", 1000)];
+  const blocks = [["rB"]];
+  for (let i = 0; i < 6; i++) {
+    turns.push({ sourceId: "u" + i, message: { role: "user", content: "Next" } }, cjk("w" + i, 320));
+    blocks.push(["rw" + i]);
+  }
+  items.unshift(...turns);
+  items.push(workItem("tail", 100));
+  const groups = groupsOf(items);
+  const work = groups.filter(g => g.kind === "work").slice(0, -1);
+  assert.deepEqual(work.map(g => g.tokens), [100, 1000, ...Array(6).fill(320)]);
+  assert.equal(planUrgentWork(groups, work, c.policy.est).relief, 2516);
+  const notice = c.notice(items);
+  assert.match(notice, /Completed ranges: rB /);
+  assert.equal(estimateTokens(notice), 769);
+  assert.equal(c.grant.relief, 2516);
+  assertGrantBlocks(groups, c.grant, blocks);
+
+  // Keeping an earlier turn makes A an interior group. Skipping it would
+  // falsely offer 2782 relief by combining rprev with the trimmed suffix.
+  const { c: earlier } = postFoldSession(2200);
+  items.unshift(workItem("prev", 320), { sourceId: "before", message: { role: "user", content: "Next" } });
+  assert.ok(earlier.notice(items));
+  assert.equal(earlier.grant.relief, 2608);
+  assertGrantBlocks(groupsOf(items), earlier.grant, [["rprev"], ["rA", "rB"], ...blocks.slice(1, -1)]);
+});
+
+for (const barrier of [false, true]) {
+  test("P0-B trim a leading archive group to fit 5516 relief in eight blocks at a 5356 minimum" +
+      (barrier ? " beside a 9 MiB summary barrier" : ""), () => {
+    const { c, items } = postFoldSession(5100);
+    const turns = [320, 500, 500].map((tokens, i) => ({ sourceId: "ABC"[i], message: sizedWork(3, tokens) }));
+    const blocks = [["rB", "rC"]];
+    for (let i = 0; i < 6; i++) {
+      turns.push({ sourceId: "u" + i, message: { role: "user", content: "Next" } }, workItem("w" + i, 600));
+      blocks.push(["rw" + i]);
+    }
+    turns.push(...summaryPair(barrier));
+    blocks.push(barrier ? ["xaaa"] : ["xaaa", "xbbb"]);
+    items.unshift(...turns);
+    items.push(workItem("tail", 100));
+    const groups = groupsOf(items);
+    if (barrier) assert.equal(groups.find(g => g.id === "xbad").archiveBytes, 9 * MiB);
+    const notice = c.notice(items);
+    assert.match(notice, /Completed ranges: rB\.\.rC /);
+    assert.ok(estimateTokens(notice) <= 800);
+    assert.equal(c.grant.relief, 5516);
+    assertGrantBlocks(groups, c.grant, blocks);
+  });
+}
+
+test("P0-B an exact 8 MiB singleton splits equal-length partitions by executable relief", () => {
+  const { c, items } = postFoldSession();
+  items.push(workItem("A", 2000), { sourceId: "B", message: sizedWork(8, 50) },
+    workItem("C", 5000), workItem("tail", 100));
+  const groups = groupsOf(items);
+  assert.equal(groups[2].archiveBytes, 8 * MiB);
+  assert.equal(groups[2].archivable, true);
+  assert.equal(planUrgentWork(groups, groups.slice(1, 3), c.policy.est).relief, 1840);
+  assert.match(c.notice(items), /Completed ranges: rC \(5000 tokens, work/);
+  assert.equal(c.grant.relief, 4600);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rC"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rC", text: "Done" }])[0].ids, ["C"]);
+});
+
+test("P0-B partition scoring cannot add savings across a skipped group", () => {
+  const { c, items } = postFoldSession();
+  const spec = [[5, 1000], [2, 320], [2, 1], [5, 1], [2, 1000]];
+  items.push(...spec.map(([mib, tokens], i) => ({ sourceId: String(i), message: sizedWork(mib, tokens) })),
+    workItem("tail", 100));
+  const groups = groupsOf(items);
+  const offer = planUrgentWork(groups, groups.slice(1, -1), c.policy.est);
+  // The locally cheaper 0..1 and 3..4 cannot execute together across 2.
+  assert.equal(offer.relief, 2108);
+  assert.ok(c.notice(items));
+  assert.equal(c.grant.relief, 2108);
+  assert.deepEqual([...c.grant.blocks.values()], [0, 1, 1, 2, 2]);
+  assert.equal(planFold(groups, c.grant, [
+    { start_id: "r0", text: "a" }, { start_id: "r1", end_id: "r2", text: "a" },
+    { start_id: "r3", end_id: "r4", text: "a" },
+  ]).length, 3);
+});
+
+test("P0-B the 800-token notice keeps six consecutive CJK blocks and the profitable last block", () => {
+  const { c, items } = postFoldSession();
+  for (let i = 0; i < 7; i++) {
+    const id = "find" + i;
+    items.push({ sourceId: "w" + i, message: { role: "assistant", content: text("汉".repeat(64) + "w".repeat(896)) } },
+      { sourceId: id, message: { role: "assistant", content: [contextCall(id, { action: "find", queries: ["old"] })] } },
+      { sourceId: "res" + id, message: { role: "toolResult", toolName, toolCallId: id, content: text("matches"), isError: false } });
+  }
+  items.push(workItem("eligible", 5000), workItem("tail", 100));
+  const groups = groupsOf(items);
+  const work = groups.filter(g => g.kind === "work" && !g.maintenance);
+  assert.deepEqual(work.map(g => g.tokens), [...Array(7).fill(320), 5000, 100]);
+  assert.equal(planUrgentWork(groups, work.slice(0, 7), c.policy.est).relief, 1596);
+  const notice = c.notice(items);
+  assert.match(notice, /religible \(5000 tokens, work/);
+  assert.ok(estimateTokens(notice) <= 800);
+  assert.doesNotMatch(notice, /rw0 \(/);
+  const ids = ["rw1", "rw2", "rw3", "rw4", "rw5", "rw6", "religible"];
+  assert.equal(c.grant.relief, 6196);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ids);
+  assert.deepEqual([...c.grant.spans.keys()], ids);
+  assert.equal(planFold(groups, c.grant, ids.map(start_id => ({ start_id, text: "a" }))).length, 7);
+});
+
+for (const barrier of [false, true]) {
+  test("P0-B the eight-block grant trades one work block for " +
+      (barrier ? "one summary beside a 9 MiB barrier" : "an adjacent summary pair"), () => {
+    const { c, items } = postFoldSession(2300);
+    const turns = [];
+    for (let i = 0; i < 8; i++) {
+      turns.push({ sourceId: "u" + i, message: { role: "user", content: "Next" } }, workItem("w" + i, 320));
+    }
+    turns.push(...summaryPair(barrier));
+    items.unshift(...turns);
+    items.push(workItem("tail", 100));
+    const groups = groupsOf(items);
+    const work = groups.filter(g => g.kind === "work").slice(0, 8);
+    if (barrier) assert.equal(groups.find(g => g.id === "xbad").archiveBytes, 9 * MiB);
+    assert.equal(planUrgentWork(groups, work, c.policy.est).relief, 2128);
+    const notice = c.notice(items);
+    assert.match(notice, barrier ? /xaaa \(2200 tokens, summary/ : /xaaa\.\.xbbb \(2200 tokens, summary/);
+    assert.ok(estimateTokens(notice) <= 800);
+    const ids = work.slice(0, 7).map(g => g.id);
+    assert.equal(c.grant.relief, 3182);
+    assert.equal(c.grant.ranges.length, 8);
+    assert.deepEqual(c.grant.decision.authorizedWorkIds, ids);
+    assert.deepEqual(c.grant.decision.authorizedSummaryIds, barrier ? ["xaaa"] : ["xaaa", "xbbb"]);
+    if (barrier) {
+      assert.deepEqual(c.grant.decision.order.summary, ["xaaa", "xbad", "xbbb"]);
+      assert.doesNotMatch(notice, /xbad|xbbb/);
+    }
+    const changes = ids.map(start_id => ({ start_id, text: "a" }));
+    changes.push({ start_id: "xaaa", end_id: barrier ? "xaaa" : "xbbb", text: "Merged" });
+    assert.equal(planFold(groups, c.grant, changes).length, 8);
+  });
+}
+
+test("P0-B the best seven work blocks for a mixed notice can lie outside the best eight", () => {
+  const { c, items } = postFoldSession(3000);
+  const completed = [];
+  for (let i = 0; i < 16; i++) {
+    const tokens = i < 8 ? 320 : i === 8 ? 20 : 350;
+    completed.push({ sourceId: "u" + i, message: { role: "user", content: "Next" } }, workItem("w" + i, tokens));
+  }
+  items.unshift(...completed, summaryItem("aaa", 1100), summaryItem("bbb", 1100));
+  items.push(workItem("tail", 100));
+  const groups = groupsOf(items);
+  const work = groups.filter(g => g.kind === "work").slice(0, -1);
+  const solo = planUrgentWork(groups, work, c.policy.est);
+  assert.deepEqual(solo.work, work.slice(0, 8));
+  assert.equal(solo.relief, 2128);
+  assert.ok(c.notice(items));
+  assert.equal(c.grant.relief, 3392);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, work.slice(9).map(g => g.id));
+  assert.deepEqual(c.grant.decision.authorizedSummaryIds, ["xaaa", "xbbb"]);
+});
+
+test("P1 a suppressed 920-token emergency leaves the next step free to offer 5520 tokens", () => {
+  const { c, items, usage, ctx } = postFoldSession();
+  items.push(workItem("A", 1000), workItem("big", 5000));
+  const groups = groupsOf(items);
+  assert.equal(planUrgentWork(groups, [groups[1]], c.policy.est).relief, 920);
+  assert.equal(c.notice(items), undefined);
+  assert.equal(c.grant, undefined);
+  assert.equal(c.policy.lastUrgentHeadroom, undefined);
+  items.push(workItem("tail", 100));
+  c.observe(items.at(-1).message);
+  usage.tokens = 172900;
+  assert.match(c.configure(ctx).notice(items), /Completed ranges: rA\.\.rbig \(6000 tokens, work/);
+  assert.equal(c.steps, 1);
+  assert.equal(c.grant.relief, 5520);
+  assert.equal(c.policy.lastUrgentHeadroom, 10716);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rA", "rbig"]);
+});
+
+test("P1 a duplicate protected ID leaves unrelated completed work executable", () => {
+  const { c, items } = pressureSession(172800);
+  items.splice(0, 1, workItem("dup", 100), workItem("safe", 5000));
+  items.push(workItem("dup", 100));
+  const groups = groupsOf(items);
+  assert.match(c.notice(items), /Protected tail: rdup/);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rsafe"]);
+  assert.equal(c.grant.relief, 4600);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rsafe", text: "Done" }])[0].ids, ["safe"]);
+  assert.throws(() => planFold(groups, c.grant, [{ start_id: "rdup", text: null }]), /Protected/);
+});
+
+test("P0-B stop relaxing when one more work group and grantable summaries suffice together", () => {
+  const { c, items } = pressureSession(172800);
+  items.splice(0, 1, summaryItem("aaa", 1100), summaryItem("bbb", 1100), workItem("done", 600));
+  items.push(workItem("active", 600), workItem("next", 5000), workItem("tail", 100));
+  assert.match(c.notice(items), /Protected tail: rnext/);
+  assert.deepEqual(c.grant.decision.authorizedSummaryIds, ["xaaa", "xbbb"]);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rdone", "ractive"]);
+  assert.ok(c.grant.relief >= 2024);
+  assert.equal(planFold(groupsOf(items), c.grant, [
+    { start_id: "xaaa", end_id: "xbbb", text: "Merged" },
+    { start_id: "rdone", text: "Done" }, { start_id: "ractive", text: "Active" },
+  ]).length, 3);
+});
+
+test("P0-B summaries smaller than their minimum checkpoint grant no urgent relief", () => {
+  const { c, items } = pressureSession(172800);
+  items.splice(0, 1, summaryItem("aaa", 20), summaryItem("bbb", 20));
+  const groups = groupsOf(items);
+  const offer = planUrgentWork(groups, [], c.policy.est, groups.slice(0, 2));
+  assert.equal(offer.relief, 0);
+  assert.deepEqual(offer.summaries, []);
+  assert.equal(c.notice(items), undefined);
+});
+
+test("P0-B at 172800 separated summaries offer only 1320 and cannot displace 2208 active tokens", () => {
+  const { c, items } = pressureSession(172800);
+  const huge = summaryItem("bad", 2200);
+  huge.message.metadata = "m".repeat(9 * MiB);
+  items.splice(0, 1, summaryItem("aaa", 2200), huge, summaryItem("bbb", 2200));
+  items.push(workItem("active", 2400), workItem("tail", 100));
+  const groups = groupsOf(items);
+  assert.deepEqual(groups.slice(0, 3).map(g => [g.kind, g.tokens, g.archivable]),
+    [["summary", 2200, true], ["summary", 2200, false], ["summary", 2200, true]]);
+  const ids = ["xaaa", "xbbb"];
+  const grant = makeGrant(groups, { authorizedIds: ids, authorizedSummaryIds: ids, authorizedWorkIds: [] },
+    c.tier, undefined, undefined, c.policy.est);
+  assert.equal(grant.relief, 1320);
+  assert.deepEqual(grant.decision.authorizedSummaryIds, ["xaaa"]);
+  assert.match(c.notice(items), /Completed ranges: ractive \(2400 tokens, work/);
+  assert.equal(c.grant.relief, 2208);
+  assert.deepEqual(c.grant.decision.authorizedSummaryIds, []);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "ractive", text: "Done" }])[0].ids, ["active"]);
+});
+
+test("P1-D 24 unprofitable 300-token turns cannot suppress urgent active relief at 175949", () => {
+  const { c, items } = pressureSession(175949);
+  items.shift();
+  const completed = [];
+  for (let i = 0; i < 24; i++) {
+    completed.push({ sourceId: "u" + i, message: { role: "user", content: "u" } },
+      { sourceId: "done" + i, message: { role: "assistant", content: text("w".repeat(1200)) } });
+  }
+  items.unshift(...completed);
+  items.push({ sourceId: "older", message: sizedWork(1, 104000) },
+    { sourceId: "tail", message: { role: "assistant", content: text("t".repeat(11947 * 4)) } });
+  const groups = groupsOf(items);
+  const ids = groups.slice(0, 48).filter(g => g.kind === "work").map(g => g.id);
+  assert.equal(ids.length, 24);
+  assert.equal(groups.slice(0, 48).filter(g => g.kind === "work").reduce((sum, g) => sum + g.tokens, 0), 7200);
+  assert.equal(makeGrant(groups, { authorizedIds: ids, authorizedWorkIds: ids, authorizedSummaryIds: [] }, c.tier), undefined);
+  const d = new PolicyController(c.policy.cfg).decide(groups, c.latest);
+  assert.equal(d.removableTokens, 104000);
+  assert.deepEqual(d.candidateIds, ["rolder"]);
+  const notice = c.notice(items);
+  assert.match(notice, /Completed ranges: rolder \(104000 tokens, work/);
+  assert.match(notice, /Protected tail: rtail/);
+  assert.equal(c.grant.decision.mode, "urgent");
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rolder"]);
+  assert.deepEqual(planFold(groups, c.grant, [{ start_id: "rolder", text: "Done" }])[0].ids, ["older"]);
+});
+
+test("P1-D 24 adjacent 300-token groups still pay for one completed checkpoint", () => {
+  const { c, items } = pressureSession(175949);
+  items.shift();
+  items.unshift(...Array.from({ length: 24 }, (_, i) => ({
+    sourceId: "done" + i, message: { role: "assistant", content: text("w".repeat(1200)) },
+  })));
+  items.push({ sourceId: "older", message: sizedWork(1, 104000) },
+    { sourceId: "tail", message: { role: "assistant", content: text("t".repeat(11947 * 4)) } });
+  const notice = c.notice(items);
+  assert.match(notice, /rdone0\.\.rdone23 \(7200 tokens, work/);
+  assert.match(notice, /Protected tail: rolder/);
+  const plans = planFold(groupsOf(items), c.grant, [{ start_id: "rdone0", end_id: "rdone23", text: "Done" }]);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].ids.length, 24);
+});
+
+test("P0-1 / P1-6 a 9 MiB completed group cannot crowd out 104000 active tokens at 175949", () => {
+  const { c, items } = pressureSession(175949);
+  const logs = [];
+  c.log = event => logs.push(event);
+  items[0].message = sizedWork(9, 60000);
+  items.push({ sourceId: "older", message: sizedWork(1, 104000) },
+    { sourceId: "latest", message: { role: "assistant", content: text("w".repeat(11947 * 4)) } });
+  const groups = groupsOf(items);
+  assert.equal(groups.reduce((n, g) => n + g.tokens, 0), 175949);
+  assert.equal(Buffer.byteLength(JSON.stringify(groups[0].messages)), 9 * MiB);
+  const notice = c.notice(items);
+  assert.match(notice, /rolder \(104000 tokens, work/);
+  assert.match(notice, /Protected tail: rlatest/);
+  assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rolder"]);
+  assert.deepEqual(logs, [{ event: "fold_excluded", reason: "archive_limit", id: "rold",
+    bytes: 9 * MiB, limit: 8 * MiB }]);
+  const decision = new PolicyController(c.policy.cfg).decide(groups, c.latest);
+  assert.ok(decision.urgent);
+  assert.equal(decision.inventory.completedTokens, 0);
+  assert.equal(decision.removableTokens, 104000);
+  assert.deepEqual(decision.candidateIds, ["rolder"]);
+});
+
+test("P0-1 urgent folds cannot recycle their own exchanges or promote the last real work", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  f.ctx.getContextUsage = () => ({ tokens: 176004, contextWindow: 200000 });
+  history(f, 2);
+  f.round("protected", text("last work".repeat(2000)));
+  const targets = [];
+  for (let step = 0; step < 25; step++) {
+    const notice = f.notice();
+    if (!notice) break;
+    const start_id = /Completed ranges: (\w+)/.exec(notice)[1];
+    targets.push(start_id);
+    assert.ok(["ritem0", "ritem1"].includes(start_id));
+    const id = "maintenance" + step;
+    const args = { action: "fold", changes: [{ start_id, text: null }] };
+    f.assistant(id, [{ type: "thinking", thinking: "plan ".repeat(360) }, contextCall(id, args)]);
+    const response = await f.execute(args, id);
+    f.result(id, response.content, toolName);
+    f.apply(f.boundary(id).entries);
+  }
+  assert.deepEqual(targets, ["ritem0", "ritem1"]);
+  assert.equal(f.notice(), undefined);
+  assert.equal(f.hooks.session_before_compact({ reason: "overflow" }, f.ctx), undefined);
+  assert.match(await f.command("status"), /L3 folds 2/);
+});
+
+test("P0-1 post-fold relief includes the prior maintenance exchange and actual new call", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  f.user("old");
+  f.round("big");
+  f.assistant("small", text("a".repeat(1600)));
+  f.user("now");
+  assert.ok(f.notice());
+  const args = fold("rbig");
+  f.assistant("first", [contextCall("first", args), { type: "thinking", thinking: "x".repeat(1800) }]);
+  const response = await f.execute(args, "first");
+  f.result("first", response.content, toolName);
+  f.apply(f.boundary("first").entries);
+  assert.equal(f.notice(), undefined, "400 gross tokens cannot pay for a 450+ token exchange");
+  f.round("large");
+  f.boundary("large");
+  f.round("tail", text("ok"));
+  f.boundary("tail");
+  assert.match(f.notice(), /rlarge/);
+  const next = fold("rlarge");
+  f.assistant("overhead", [contextCall("overhead", next), { type: "thinking", thinking: raw }]);
+  await assert.rejects(f.execute(next, "overhead"), /maintenance exchange/);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 1);
+});
+
+test("P0-1 an expanded final maintenance receipt cannot turn an urgent bypass into a net loss", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f, 2);
+  assert.ok(f.notice());
+  f.apply((await submit(f, fold().changes)).drafts);
+  assert.match(f.notice(), /ritem1/);
+  const args = fold("ritem1");
+  f.assistant("next", [contextCall("next", args)]);
+  const receipt = await f.execute(args, "next");
+  f.result("next", [...receipt.content, ...text(raw)], toolName);
+  assert.equal(f.boundary("next"), undefined);
+  assert.match(await f.command("status"), /L3 folds 1/);
+});
+
+test("P0-1 an experimental append cannot claim the retained summary as urgent relief", () => {
+  const { c, items } = pressureSession(198000, "experimental");
+  items[0].message.content = summary("abc", 3000);
+  items.splice(1, 0, { sourceId: "second", message: { role: "assistant", content: summary("def", 3000) } });
+  c.postFoldUntil = 8;
+  assert.match(c.notice(items), /xold\.\.xsecond/);
+  const args = { action: "fold", changes: [{ start_id: "xold", text: "A correction", correction: true }] };
+  items.push({ sourceId: "tool", message: { role: "assistant", content: [contextCall("call", args)] } });
+  assert.throws(() => c.queue("call", args.changes, items, {}), /maintenance exchange/);
+});
+
+test("P0-2 repeated successful find calls respect urgent ignore pacing", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  const delivered = [];
+  for (let step = 0; step < 16; step++) {
+    if (f.notice()) delivered.push(step);
+    const id = "find" + step;
+    const args = { action: "find", queries: ["numbered"] };
+    f.assistant(id, [contextCall(id, args)]);
+    const response = await f.execute(args, id);
+    f.result(id, response.content, toolName);
+    f.boundary(id);
+  }
+  assert.deepEqual(delivered, [0, 5, 10, 15]);
+});
+
+test("P0-2 a search keeps one silent opportunity to fold the original work", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  history(f);
+  assert.ok(f.notice());
+  const args = { action: "find", queries: ["numbered"] };
+  f.assistant("find", [contextCall("find", args)]);
+  f.result("find", (await f.execute(args, "find")).content, toolName);
+  f.boundary("find");
+  assert.equal(f.notice(), undefined);
+  assert.equal(f.notice(), undefined);
+  assert.deepEqual((await submit(f, fold().changes)).drafts.map(e => e.targetId), ["item0", "resitem0"]);
+});
+
+test("P0-2 the silent search grant expires at turn_end without waiting for another context callback", () => {
+  const { c, items } = pressureSession(198000);
+  assert.ok(c.notice(items));
+  for (const id of ["one", "two"]) {
+    const message = { role: "assistant", content: [contextCall(id, { action: "find", queries: ["old"] })] };
+    const result = { role: "toolResult", toolName, toolCallId: id, content: text("matches") };
+    items.push({ sourceId: id, message }, { sourceId: "res" + id, message: result });
+    c.observe(message, [result], undefined, id);
+    assert.equal(c.grant, undefined);
+    assert.equal(c.ignoreStreak, 1);
+    assert.equal(c.notice(items), undefined);
+    assert.equal(Boolean(c.grant), id === "one");
+  }
+});
+
+test("P0-3 a later done decision protects the full active tail after emergency unlock", () => {
+  const p = new PolicyController({ usableWindow: 183616, rates: [1, 1, 1], rentCost: () => 1e7 });
+  const work = sourceId => ({ sourceId, message: { role: "assistant", content: text("a".repeat(4000)) } });
+  const items = [work("old"), { sourceId: "current", message: { role: "user", content: "Next" } },
+    work("a0"), work("a1"), work("a2")];
+  const urgent = p.decide(groupsOf(items), 172800);
+  assert.ok(urgent.urgent && urgent.emergencyTailRelaxed);
+  assert.ok(urgent.authorizedWorkIds.includes("ra0"));
+  for (let i = 0; i < 37; i++) items.push(work("b" + i));
+  const groups = groupsOf(items);
+  const decision = p.decide(groups, 172801);
+  assert.equal(decision.mode, "done");
+  assert.equal(decision.protectedTailStartId, "ra0");
+  assert.deepEqual(decision.authorizedWorkIds, ["rold"]);
+  for (const d of [decision, { ...decision, authorizedIds: urgent.authorizedIds, authorizedWorkIds: urgent.authorizedWorkIds }]) {
+    const grant = makeGrant(groups, d, { preset: "latest" });
+    assert.match(grant.notice, /Protected tail: ra0/);
+    assert.deepEqual([...grant.spans.keys()], ["rold"]);
+    assert.deepEqual(grant.decision.authorizedWorkIds, ["rold"]);
+    assert.throws(() => planFold(groups, grant, [{ start_id: "ra0", text: null }]), /Protected/);
+  }
+});
+
+test("P0-3 a duplicate last ra0 cannot move the protected boundary past stale urgent ra1", () => {
+  const p = new PolicyController({ usableWindow: 183616, rates: [1, 1, 1], rentCost: () => 1e7 });
+  const items = [workItem("old", 1000), { sourceId: "current", message: { role: "user", content: "Next" } },
+    workItem("a0", 1000), workItem("a1", 2000), workItem("a2", 1000)];
+  const urgent = p.decide(groupsOf(items), 172800);
+  assert.deepEqual(urgent.authorizedWorkIds, ["rold", "ra0", "ra1"]);
+  for (let i = 0; i < 36; i++) items.push(workItem("b" + i, 1000));
+  items.push(workItem("a0", 1000));
+  const groups = groupsOf(items);
+  const decision = p.decide(groups, 172801);
+  assert.equal(decision.mode, "done");
+  assert.equal(decision.protectedCount, 40);
+  assert.equal(decision.protectedTailStartId, "ra0");
+  const grant = makeGrant(groups, { ...decision, authorizedIds: urgent.authorizedIds,
+    authorizedWorkIds: urgent.authorizedWorkIds }, { preset: "latest" });
+  assert.throws(() => planFold(groups, grant, [{ start_id: "ra1", text: null }]), /Protected/);
+  assertGrantBlocks(groups, grant, [["rold"]]);
+});
+
+for (const action of ["fold", "find"]) {
+  test("P1 duplicate active tail retains scoped work after " +
+      (action === "fold" ? "a rejected solo fold" : "a successful solo find"), () => {
+    const { c, items } = pressureSession(172800);
+    items.shift();
+    items.push(workItem("dup", 100), workItem("safe", 5000), workItem("dup", 100));
+    assert.match(c.notice(items), /Protected tail: rdup/);
+    assert.deepEqual(c.grant.decision.authorizedWorkIds, ["rsafe"]);
+    const args = action === "fold" ? { action, changes: [{ start_id: "rsafe" }] } : { action, queries: ["safe"] };
+    const message = { role: "assistant", content: [contextCall(action, args)] };
+    const result = { role: "toolResult", toolName, toolCallId: action, isError: action === "fold",
+      content: text(action === "fold" ? "missing text" : "matches") };
+    items.push({ sourceId: action, message });
+    if (action === "fold") assert.throws(() => c.queue(action, args.changes, items, {}), /Invalid fold summary/);
+    items.push({ sourceId: "result", message: result });
+    c.observe(message, [result], undefined, action);
+    const notice = c.notice(items);
+    if (action === "fold") assert.match(notice, /Completed ranges: rsafe /);
+    else assert.equal(notice, undefined);
+    assert.ok(c.grant);
+    assert.equal(c.grant.retry, action === "fold");
+    assert.equal(c.grant.decision.protectedCount, 1);
+    assert.equal(c.grant.decision.protectedTailStartId, "rdup");
+    const groups = groupsOf(items);
+    assertGrantBlocks(groups, c.grant, [["rsafe"]]);
+    assert.throws(() => planFold(groups, c.grant, [{ start_id: "rdup", text: null }]), /Protected/);
+  });
+}
+
+test("P0-3 a duplicate source ID in the protected tail vetoes earlier work with the same ID", () => {
+  const { c, items } = pressureSession(198000);
+  items.push(structuredClone(items[0]));
+  const groups = groupsOf(items);
+  const d = c.policy.decide(groups, c.latest);
+  assert.equal(d.protectedTailStartId, "rold");
+  assert.deepEqual(d.authorizedWorkIds, []);
+  assert.equal(makeGrant(groups, d, c.tier), undefined);
+});
+
+test("P1 rdone cannot delete a result whose source is also the protected rtail", () => {
+  const { c, items } = pressureSession(198000);
+  items.splice(0, 1, { sourceId: "done", message: { role: "assistant", content: [call("done")] } },
+    { sourceId: "tail", message: { role: "toolResult", toolName: "bash", toolCallId: "done", content: text(raw) } });
+  items.push(workItem("tail", 100));
+  const groups = groupsOf(items);
+  assert.deepEqual(groups.map(g => [g.id, g.ids]), [
+    ["rdone", ["done", "tail"]], ["ruser", ["user"]], ["rtail", ["tail"]],
+  ]);
+  const decision = { authorizedIds: ["rdone"], authorizedWorkIds: ["rdone"], authorizedSummaryIds: [],
+    protectedTailStartId: "rtail" };
+  const changes = [{ start_id: "rdone", text: null }];
+  // A valid prior grant still matches rdone's fingerprint when another occurrence appears.
+  const prior = groupsOf([...items.slice(0, -1), workItem("previous", 100)]);
+  const grant = makeGrant(prior, { ...decision, protectedTailStartId: "rprevious" }, c.tier);
+  const plans = planFold(prior, grant, changes);
+  assert.deepEqual(foldDrafts(plans, prior).map(d => d.targetId), ["done", "tail"]);
+  assert.throws(() => planFold(groups, grant, changes), /Protected/);
+  assert.throws(() => foldDrafts(plans, groups), /Protected/);
+  assert.equal(makeGrant(groups, decision, c.tier), undefined);
+  for (const policy of [c.policy, new PolicyController({ ...c.policy.cfg, planUrgentWork: undefined })]) {
+    const d = policy.decide(groups, c.latest);
+    assert.deepEqual(d.authorizedWorkIds, []);
+    assert.deepEqual(d.candidateIds, []);
+    assert.equal(d.removableTokens, 0);
+  }
+  assert.equal(planUrgentWork(groups, [groups[0]], c.policy.est).relief, 0);
+});
+
+test("P1 user, incomplete and unauthorized groups also protect shared result sources", () => {
+  const { c } = pressureSession(198000);
+  const allowed = ["rdone", "rsafe"];
+  const decision = { authorizedIds: allowed, authorizedWorkIds: allowed, authorizedSummaryIds: [] };
+  for (const other of [{ role: "user", content: "request" },
+    { role: "assistant", content: [call("pending")] }, workItem("shared", 100).message]) {
+    const groups = groupsOf([
+      { sourceId: "done", message: { role: "assistant", content: [call("done")] } },
+      { sourceId: "shared", message: { role: "toolResult", toolName: "bash", toolCallId: "done", content: text(raw) } },
+      workItem("safe", 1500), { sourceId: "shared", message: other },
+      { sourceId: "user", message: { role: "user", content: "Continue" } },
+    ]);
+    const grant = makeGrant(groups, decision, c.tier);
+    assert.deepEqual(grant.decision.authorizedWorkIds, ["rsafe"]);
+    assert.throws(() => planFold(groups, grant, [{ start_id: "rdone", text: null }]), /Protected/);
+  }
+});
+
+test("P0-4 refreshed usage replays the same retry and never charges another step", () => {
+  for (const pressure of [175000, 198000]) {
+    const { c, items, usage, ctx } = pressureSession(pressure);
+    assert.ok(c.notice(items));
+    failedFold(c, items, "fold", true);
+    assert.equal(c.strikes, 1, "execute error plus failed result count once");
+    const retry = c.notice(items);
+    assert.match(retry, /rold/);
+    const grant = c.grant;
+    assert.ok(grant.retry);
+    const before = [c.policy.est.stageCalls, c.policy.est.intervalSteps, c.policy.rentDone];
+    usage.tokens++;
+    assert.equal(c.configure(ctx).notice(items), retry);
+    assert.equal(c.latest, pressure + 1);
+    assert.equal(c.grant, grant);
+    assert.deepEqual([c.policy.est.stageCalls, c.policy.est.intervalSteps, c.policy.rentDone], before);
+    items[0].message.content = text("different".repeat(1000));
+    assert.equal(c.notice(items), undefined);
+    assert.equal(c.notice(items), undefined);
+    assert.equal(c.grant, undefined);
+  }
+  const { c, items, usage, ctx } = pressureSession(168000);
+  assert.equal(c.notice(items), undefined);
+  const rent = c.policy.rentDone;
+  usage.tokens++;
+  assert.equal(c.configure(ctx).notice(items), undefined);
+  assert.equal(c.policy.est.stageCalls, 1);
+  assert.equal(c.policy.est.intervalSteps, 1);
+  assert.equal(c.policy.rentDone, rent);
+});
+
+test("P0-4 late L2 confirmation cannot reissue an already consumed retry in the same step", () => {
+  const { c, items } = pressureSession(198000);
+  assert.ok(c.notice(items));
+  failedFold(c, items, "fold", true);
+  assert.ok(c.notice(items));
+  assert.ok(c.grant.retry);
+  const steps = c.policy.est.stageCalls;
+  items[0].message.content = text("edited".repeat(600));
+  c.onLocalPrune([{ targetId: "old", tokens: 1000, cardTokens: 900 }], items);
+  assert.equal(c.notice(items), undefined);
+  assert.equal(c.grant, undefined);
+  assert.equal(c.policy.est.stageCalls, steps);
+});
+
+test("P1-5 pre-execute schema errors count as rejections for fold and replace, once each", () => {
+  const { c, items } = pressureSession(198000);
+  assert.ok(c.notice(items));
+  failedFold(c, items, "replace");
+  assert.equal(c.strikes, 1);
+  assert.equal(c.ignoreStreak, 0);
+  assert.match(c.notice(items), /rold/);
+  assert.ok(c.grant.retry);
+  failedFold(c, items, "fold");
+  assert.equal(c.strikes, 2);
+  assert.equal(c.ignoreStreak, 0);
+  assert.ok(c.paused);
+  c.onUserTurn();
+  for (let i = 0; i < 7; i++) {
+    assert.equal(c.notice(items), undefined);
+    c.observe({});
+  }
+  assert.ok(c.notice(items));
+});
+
+test("P1-5 a real concurrent L2 cut narrows the retry to unchanged work", async t => {
+  const f = setup(t, { GUARD_USER_SPANS: "1" });
+  f.user("old");
+  f.assistant("unchanged", text("a".repeat(4000)));
+  f.round("cut");
+  f.user("current");
+  assert.match(f.notice(), /runchanged\.\.rcut/);
+  const args = fold("runknown");
+  f.assistant("bad", [contextCall("bad", args)]);
+  await assert.rejects(f.execute(args, "bad"), /Unknown start_id/);
+  f.result("bad", text("rejected"), toolName);
+  f.entries.at(-1).messages[0].isError = true;
+  const edits = f.boundary("bad").entries;
+  assert.deepEqual(edits.map(e => e.targetId), ["rescut"]);
+  f.apply(edits);
+  const retry = f.notice();
+  assert.match(retry, /runchanged/);
+  assert.doesNotMatch(retry, /rcut/);
+  assert.equal(f.notice(), retry);
+  await assert.rejects(submit(f, fold("rcut").changes), /unauthorized/);
+});
+
+test("P1-5 an empty fingerprint intersection suppresses a fresh urgent invitation", () => {
+  const { c, items } = pressureSession(198000);
+  assert.ok(c.notice(items));
+  failedFold(c, items, "fold", true);
+  items[0].message.content = text("edited".repeat(600));
+  c.onLocalPrune([{ targetId: "old", tokens: 1000, cardTokens: 900 }], items);
+  assert.equal(c.notice(items), undefined);
+  assert.equal(c.notice(items), undefined);
+  assert.equal(c.grant, undefined);
+});
+
+test("P1-5 revision-only restrictions survive a rejected offer and pressure refresh", async t => {
+  const f = setup(t, { PRESET: "experimental", LOCAL_CUT: "0" });
+  const usage = { tokens: 11000, contextWindow: 200000 };
+  f.ctx.getContextUsage = () => usage;
+  for (const id of ["a", "b", "c"]) f.assistant(id, summary(id, 1200));
+  f.user("current");
+  f.hooks.before_agent_start({}, f.ctx);
+  assert.match(f.notice(), /Only revise a single summary/);
+  const args = { action: "replace", changes: [{ start_id: "xb", text: null }] };
+  f.assistant("bad", [contextCall("bad", args)]);
+  await assert.rejects(f.execute(args, "bad"), /Revision only/);
+  f.result("bad", text("rejected"), toolName);
+  f.boundary("bad");
+  const retry = f.notice();
+  assert.match(retry, /Only revise a single summary/);
+  assert.match(retry, /xb /);
+  usage.tokens = 198000;
+  assert.equal(f.notice(), retry);
+  const { drafts } = await submit(f, [{ start_id: "xb", text: "Corrected.", override: true }]);
+  assert.deepEqual(drafts.map(d => d.targetId), ["b"]);
+});
+
+test("P1-6 price the real minimum checkpoint, including directory and ingress links", () => {
+  for (const ingress of [false, true]) {
+    const id = "original";
+    const tool = { role: "assistant", content: [call(id)] };
+    const marker = ingress ? "[shadow:ingress:original]" : "";
+    const overhead = groupsOf([{ sourceId: "tool", message: tool }])[0].tokens;
+    for (let tokens = 309; tokens <= 345; tokens++) {
+      const messages = [tool, { role: "toolResult", toolName: "bash", toolCallId: id,
+        content: text(marker.padEnd((tokens - overhead) * 4, "a")) }];
+      const { groups, grant } = rangeFixture(messages);
+      const target = "fold:00000000-0000-0000-0000-000000000000";
+      const minimum = estimateTokens("a\n[shadow:" + target + "]\n" + directory(messages, target).text);
+      assert.equal(groups[0].tokens, tokens);
+      assert.equal(Boolean(grant), tokens - minimum >= 256);
+      if (tokens === 309 || (ingress && tokens <= 315)) assert.equal(grant, undefined);
+      if (grant) {
+        const [plan] = planFold(groups, grant, [{ start_id: "r000001", text: "a" }]);
+        assert.equal(plan.observation.summaryTokens, minimum);
+      }
+    }
+  }
+});
+
+test("P1-6 rebalance both archive boundaries to cover A, B..C, D..E", () => {
+  const spec = [[5, 1000], [2, 1000], [2, 50], [5, 50], [2, 1000]];
+  const { groups, grant } = rangeFixture(spec.map(([mib, tokens]) => sizedWork(mib, tokens)));
+  const work = groups.slice(0, 5).map(g => g.id);
+  assert.deepEqual(grant.decision.authorizedWorkIds, work);
+  assert.deepEqual([...grant.blocks.values()], [0, 1, 1, 2, 2]);
+  assert.equal(deletionBoundaryError(grant.decision, work), null);
+  assert.match(deletionBoundaryError(grant.decision, [work[1], work[4]]), /work skips r000003/);
+  const plans = planFold(groups, grant, [
+    { start_id: work[0], text: "a" }, { start_id: work[1], end_id: work[2], text: "a" },
+    { start_id: work[3], end_id: work[4], text: "a" },
+  ]);
+  assert.deepEqual(plans.flatMap(p => p.ids), work.map(id => id.slice(1)));
+  for (const [i, plan] of plans.entries()) {
+    assert.ok(Buffer.byteLength(JSON.stringify(plan.messages)) <= 8 * MiB);
+    assert.equal(plan.observation.summaryTokens, grant.ranges[i].minimum);
+    assert.ok(plan.observation.removedTokens - plan.observation.summaryTokens >= 256);
+  }
+});
+
+test("P1-6 an unprofitable isolated middle chunk cannot leave two apparently adjacent grants", () => {
+  const { groups, grant } = rangeFixture([sizedWork(5, 1000), sizedWork(5, 50), sizedWork(5, 1000)]);
+  const [a, , c] = groups.map(g => g.id);
+  assert.equal(grant.decision.authorizedWorkIds.length, 1);
+  assert.deepEqual([...grant.spans.keys()], grant.decision.authorizedWorkIds);
+  assert.ok(deletionBoundaryError(grant.decision, [a, c]));
+  assert.throws(() => planFold(groups, grant, [{ start_id: a, text: null }, { start_id: c, text: null }]),
+    /unauthorized/);
+});
+
+test("P1-6 separate runs cannot hide an unprofitable work group between authorized blocks", () => {
+  const work = tokens => ({ role: "assistant", content: text("w".repeat(tokens * 4)) });
+  const user = { role: "user", content: "Next" };
+  const { grant } = rangeFixture([work(1000), user, work(50), user, work(1000)]);
+  assert.deepEqual(grant.decision.authorizedWorkIds, ["r000001"]);
+  assert.deepEqual([...grant.spans.keys()], ["r000001"]);
+  assert.ok(deletionBoundaryError(grant.decision, ["r000001", "r000005"]));
+});
+
+test("P1-6 equal relief across 97 groups favors the cheaper two-archive notice", () => {
+  const small = Array.from({ length: 95 }, () => ({ role: "assistant", content: text("ok") }));
+  const { groups, grant } = rangeFixture([sizedWork(5, 1000), ...small, sizedWork(5, 1000)]);
+  assert.equal(grant.ranges.length, 2);
+  assert.deepEqual(grant.decision.authorizedWorkIds, groups.slice(0, 97).map(g => g.id));
+  // Packing the tiny groups on the left gives the same relief but repeats
+  // the 64-character cue, costing 232 tokens instead of 216.
+  assert.equal(grant.relief, 1986);
+  assert.equal(estimateTokens(grant.notice), 216);
+  assert.deepEqual([...grant.blocks.values()], [0, ...Array(96).fill(1)]);
+});
+
+test("P1-6 a long run stops at an unprofitable archive and only offers a contiguous prefix", () => {
+  const small = Array.from({ length: 96 }, () => ({ role: "assistant", content: text("ok") }));
+  const { groups, grant } = rangeFixture([sizedWork(5, 1000), ...small, sizedWork(5, 50), sizedWork(5, 1000)]);
+  const prefix = groups.slice(0, 97).map(g => g.id);
+  assert.deepEqual(grant.decision.authorizedWorkIds, prefix);
+  assert.deepEqual([...grant.spans.keys()], prefix);
+  assert.equal(grant.ranges.length, 1);
+  assert.equal(deletionBoundaryError(grant.decision, prefix), null);
+  assert.ok(deletionBoundaryError(grant.decision, [prefix.at(-1), groups[98].id]));
+});
+
+test("P1-6 split UTF-8 archive payloads at group boundaries and store every authorized ID", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  f.user("old");
+  for (const id of ["a", "b", "c"]) {
+    f.round(id, text(id === "c" ? "tiny" : "data".repeat(3000)));
+    f.entries.at(-1).messages[0].details = { metadata: "测".repeat(1000000) };
+  }
+  f.user("current");
+  const notice = f.notice();
+  assert.match(notice, /ra \(.*rb\.\.rc /, "the tiny last pair shares the second checkpoint");
+  const { drafts, queued } = await submit(f, [
+    { start_id: "ra", text: "First" }, { start_id: "rb", end_id: "rc", text: "Rest" },
+  ]);
+  assert.deepEqual(drafts.map(e => e.targetId), ["a", "resa", "b", "resb", "c", "resc"]);
+  const records = [...shadowRecords("test", f.shadow)].map(ref => readShadowRecord(ref, "test"));
+  assert.equal(records.length, 2);
+  for (const [i, target] of queued.entries()) {
+    const { text: body } = records.find(r => r.targetId === target);
+    assert.ok(Buffer.byteLength(body) <= 8 * 1024 * 1024);
+    assert.equal(JSON.parse(body).length, i ? 4 : 2);
+  }
+  f.apply(drafts);
+  f.notice();
+  assert.match(await f.command("status"), /L3 folds 2/);
+});
+
+test("P1-6 reject crossing adjacent archive blocks and diagnose an individually oversize group", () => {
+  const limit = 8 * 1024 * 1024;
+  const message = { role: "assistant", content: text("x".repeat(4000)), metadata: "" };
+  const bytes = Buffer.byteLength(JSON.stringify([message]));
+  const exact = { ...message, metadata: "x".repeat(limit - bytes) };
+  const logs = [];
+  const { groups, grant } = rangeFixture([message, exact, { ...exact, metadata: exact.metadata + "!" }, message],
+    {}, e => logs.push(e));
+  assert.deepEqual([...grant.spans.keys()], ["r000001", "r000002"]);
+  assert.doesNotMatch(grant.notice, /r000003|r000004/);
+  assert.deepEqual(logs, [{ event: "fold_excluded", reason: "archive_limit", id: "r000003", bytes: limit + 1, limit }]);
+  // Even a stale grant containing both independently valid sides must fail at execution.
+  const ids = ["r000004"];
+  const right = makeGrant(groups, { authorizedIds: ids, authorizedWorkIds: ids, authorizedSummaryIds: [] },
+    { preset: "latest" });
+  const spans = new Map([...grant.spans, ...right.spans]);
+  const combined = { ...grant, spans, blocks: new Map([...grant.blocks, ["r000004", 2]]),
+    decision: { ...grant.decision, authorizedIds: [...spans.keys()], authorizedWorkIds: [...spans.keys()] } };
+  assert.match(deletionBoundaryError(combined.decision, ["r000002", "r000004"]), /work skips r000003/);
+  for (const text of [null, "Merged"]) {
+    const changes = [{ start_id: "r000002", text: null }, { start_id: "r000004", text }];
+    assert.throws(() => planFold(groups, grant, changes), /unauthorized/);
+    assert.throws(() => planFold(groups, combined, changes), /work skips r000003/);
+  }
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..r000002", text: null }]), /Split.*archive/);
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000002..r000004", text: null }]), /unauthorized/);
+});
+
+test("P1-7 revision IDs are singletons, within both budgets, while economic merges stay contiguous", () => {
+  const messages = Array.from({ length: 12 }, (_, i) => ({
+    role: "assistant", content: summary(String(i).padStart(6, "0"), 1000),
+  }));
+  const { groups, grant } = rangeFixture(messages, { revisionOnly: true });
+  assert.doesNotMatch(grant.notice, /x\d+\.\.x\d+/);
+  assert.ok(estimateTokens(grant.notice) <= 800);
+  const shown = [...grant.notice.matchAll(/x\d{6}(?= \()/g)].map(m => m[0]);
+  assert.ok(shown.length >= 3 && shown.length <= 8);
+  assert.deepEqual([...grant.spans.keys()], shown);
+  assert.deepEqual(grant.decision.authorizedSummaryIds, shown);
+  const revise = start_id => ({ start_id, text: "New fact", override: true });
+  for (const id of shown) assert.equal(planFold(groups, grant, [revise(id)])[0].ids[0], id.slice(1));
+  assert.throws(() => planFold(groups, grant, [revise("x000012")]), /unauthorized/);
+  assert.throws(() => planFold(groups, grant, shown.slice(0, 2).map(revise)), /single summary/);
+  const normal = rangeFixture(messages.slice(0, 3));
+  assert.match(normal.grant.notice, /x000001\.\.x000003/);
+  const [merged] = planFold(normal.groups, normal.grant, [{ start_id: "x000001..x000003", text: "Merged" }]);
+  assert.deepEqual(merged.ids, ["000001", "000002", "000003"]);
+});
+
+test("P1-8 transfer savings and archive links only to the same pool's retained checkpoint", () => {
+  const { groups, grant } = rangeFixture([
+    { role: "assistant", content: text("w".repeat(4000)) },
+    { role: "assistant", content: summary("abc", 2000) },
+    { role: "assistant", content: summary("def", 100) },
+  ]);
+  const changes = [
+    { start_id: "r000001", text: "Work" }, { start_id: "x000002", text: null },
+    { start_id: "x000003", text: "Merged ".repeat(500) },
+  ];
+  const [work, deleted, retained] = planFold(groups, grant, changes);
+  assert.ok(!work.summary.includes(deleted.target));
+  assert.ok(retained.summary.includes(deleted.target + ":catalog"));
+  assert.ok(retained.observation.summaryTokens > retained.observation.removedTokens);
+  assert.throws(() => planFold(groups, grant, [{ ...changes[0], text: "w".repeat(5000) }, changes[1]]),
+    /Insufficient net saving/);
+});
+
+test("P1-8 two independent merges keep separate links, ambiguous recipients are rejected", () => {
+  const { groups, grant } = rangeFixture([
+    ...Array.from({ length: 2 }, () => ({ role: "assistant", content: text("w".repeat(4000)) })),
+    ...["abc", "def", "aaa"].map(id => ({ role: "assistant", content: summary(id, 1000) })),
+  ]);
+  const changes = [
+    { start_id: "r000001", text: null }, { start_id: "r000002", text: "w".repeat(5000) },
+    { start_id: "x000003", text: null }, { start_id: "x000004", text: "State" },
+  ];
+  const [oldWork, work, oldSummary, retained] = planFold(groups, grant, changes);
+  assert.ok(work.summary.includes(oldWork.target) && !work.summary.includes(oldSummary.target));
+  assert.ok(retained.summary.includes(oldSummary.target) && !retained.summary.includes(oldWork.target));
+  assert.throws(() => planFold(groups, grant, [...changes, { start_id: "x000005", text: "Other" }]),
+    /Ambiguous merge/);
+});
+
+test("P1-9 L2 prices Pi shell, summary, custom, system and unknown suffixes", t => {
+  const f = longRewrite(t, 1);
+  const body = "x".repeat(138076 * 4);
+  f.entries.splice(-2);
+  const suffix = { sourceEntry: { id: "suffix" }, messages: [] };
+  f.entries.push(suffix);
+  const boundary = () => f.boundary("suffix", { toolResultEntryIds: [], message: {} });
+  for (const message of [
+    { role: "bashExecution", command: "cat file", output: body, truncated: true, fullOutputPath: "/tmp/log" },
+    { role: "branchSummary", summary: body }, { role: "compactionSummary", summary: body },
+    { role: "custom", content: text(body), display: false }, { role: "customMessage", content: body },
+    { role: "system", content: "", sections: { tools: body } },
+  ]) {
+    suffix.messages[0] = message;
+    assert.equal(boundary(), undefined, message.role);
+    assert.equal(f.turn().reason, "cache_rewrite");
+    assert.ok(f.turn().tailTokens >= 138077, message.role);
+  }
+  for (const message of [{ role: "future", output: body }, { role: "user", content: [{ type: "future" }] },
+    { role: "assistant", content: [{ ...call("bad"), arguments: 42n }] }]) {
+    suffix.messages[0] = message;
+    assert.equal(boundary(), undefined);
+    assert.equal(f.turn().reason, "cache_rewrite");
+  }
+  suffix.messages[0] = { role: "bashExecution", command: "cat file", output: body, excludeFromContext: true };
+  assert.equal(boundary().entries.length, 1);
+  assert.equal(f.turn().tailTokens, estimateTokens("current"));
+});
+
+test("P1-9 retained images count once in the rewrite, including images on the first card", t => {
+  const f = longRewrite(t, 1);
+  const images = Array.from({ length: 5 }, () => ({ type: "image", mimeType: "image/png", data: "YQ==" }));
+  f.entries.at(-1).messages[0].content = images;
+  assert.equal(f.boundary("tail"), undefined);
+  const { rewriteTokens, netSaved, tailTokens } = f.turn();
+  assert.ok(tailTokens >= 6000);
+  f.entries.at(-1).messages[0].content = [];
+  f.entries[2].messages[0].content.push(...images);
+  assert.equal(f.boundary("tail"), undefined);
+  assert.equal(f.turn().tailTokens, tailTokens - 6000);
+  assert.equal(f.turn().netSaved, netSaved);
+  assert.equal(f.turn().rewriteTokens, rewriteTokens);
 });

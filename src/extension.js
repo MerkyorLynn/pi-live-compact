@@ -2,13 +2,13 @@ import { appendOnlyReason, sessionPaused, settings } from "./penro-route.js";
 import { PenroSessionController } from "./penro-session.js";
 import { offload } from "./penro-ingress.js";
 import { contextTool } from "./context-tool.mjs";
-import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolveMaxRewriteRatio, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { clearUi, refreshUi, registerControls } from "./pi-ui.js";
 import { forkInfo, sessionIdOf } from "./pi-session.js";
-import { deferStaleThreshold, hasRoom, phantomLengthThreshold } from "./pi-compaction.js";
+import { deferStaleThreshold, hasRoom, phantomLengthThreshold, reserveTokens } from "./pi-compaction.js";
 import { peerOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
-import { loadPreferences, vaultDirectory, hasShadowSession, isPersisted, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot } from "./shadow.mjs";
+import { loadPreferences, vaultDirectory, hasShadowSession, isPersisted, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot, shadowTarget } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
 function itemsFromProjection(entries) {
@@ -28,38 +28,67 @@ function projectionHasCompaction(entries, items) {
     || items.some(({ message }) => message.role === "compactionSummary" || message.role === "branchSummary");
 }
 
+// Pi converts non-chat entries to user messages. Include their framing and
+// charge the same 4,800 characters per retained image as Pi's estimator.
+const IMAGE_TOKENS = 1200;
 function messageTokens(message) {
-  const content = message?.content;
-  if (typeof content === "string") return estimateTokens(content);
-  if (!Array.isArray(content)) return 0;
-  let total = 0;
-  for (const block of content) {
-    if (!block) continue;
-    if (block.type === "text" && typeof block.text === "string") total += estimateTokens(block.text);
-    else if (block.type === "thinking" && typeof block.thinking === "string") total += estimateTokens(block.thinking);
-    else if (block.type === "toolCall") {
-      total += estimateTokens(block.name);
-      if (block.arguments !== undefined) {
-        try {
-          total += estimateTokens(JSON.stringify(block.arguments));
-        } catch {
-          // Non-serializable arguments stay excluded from telemetry estimates.
-        }
+  const text = value => typeof value === "string" ? estimateTokens(value) : Infinity;
+  try {
+    switch (message?.role) {
+      case "bashExecution": {
+        if (message.excludeFromContext) return 0;
+        const { command, output, truncated, fullOutputPath, fullOutputError, exitCode } = message;
+        const status = message.cancelled ? 6 : exitCode == null || exitCode === 0 ? 0 : 8 + text(String(exitCode));
+        const note = truncated ? 16 + text(fullOutputPath || fullOutputError || "") : 0;
+        return 5 + text(command) + text(output ?? "") + status + note;
+      }
+      case "branchSummary":
+      case "compactionSummary":
+        return 28 + text(message.summary);
+      case "user": case "assistant": case "system": case "toolResult":
+      case "custom": case "customMessage":
+        break;
+      default:
+        return Infinity;
+    }
+    let total = 0;
+    if (message.role === "system") {
+      for (const section of Object.values(message.sections ?? {})) if (section) total += text(section);
+      if (message.toolsAdded) total += text(JSON.stringify(message.toolsAdded));
+    }
+    const { content } = message;
+    if (typeof content === "string") return total + text(content);
+    if (!Array.isArray(content)) return Infinity;
+    for (const block of content) {
+      switch (block?.type) {
+        case "text": total += text(block.text); break;
+        case "thinking": total += text(block.thinking); break;
+        case "image": total += IMAGE_TOKENS; break;
+        case "toolCall": total += text(block.name) + text(JSON.stringify(block.arguments)); break;
+        default: return Infinity;
       }
     }
+    return total;
+  } catch {
+    // An unserializable or unrecognized suffix cannot justify a cache rewrite.
+    return Infinity;
   }
-  return total;
 }
 
-function tailEstimates(items, accepted) {
-  const cards = new Map(accepted.map((cut) => [cut.index, cut.cardText]));
+// Count the post-edit suffix once, from the first card through the tail.
+function batchCost(items, accepted, maxRewriteRatio) {
+  // Images survive the cut, so they cost a rewrite but contribute no savings.
+  const cards = new Map(accepted.map(cut => [cut.index, cut.cardTokens + cut.images.length * IMAGE_TOKENS]));
   const tails = new Map();
   let tokens = 0;
   for (let index = items.length - 1; index >= accepted[0].index; index--) {
     if (cards.has(index)) tails.set(index, tokens);
-    tokens += cards.has(index) ? estimateTokens(cards.get(index)) : messageTokens(items[index].message);
+    tokens += cards.get(index) ?? messageTokens(items[index].message);
   }
-  return tails;
+  const netSaved = accepted.reduce((sum, cut) => sum + cut.tokens - cut.cardTokens, 0);
+  const deferred = maxRewriteRatio > 0 && (!Number.isFinite(tokens) || tokens > maxRewriteRatio * netSaved);
+  return { reason: deferred ? "cache_rewrite" : "evaluated", tails, tailTokens: tails.get(accepted[0].index),
+    netSaved, rewriteTokens: tokens, maxRewriteRatio };
 }
 
 function sessionState(sessionId) {
@@ -99,7 +128,18 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   }
   let wroteBackup = false;
   const requireBackup = resolveRequireBackup(persisted);
-  const accepted = applyShadowGate(candidates, (cut) => {
+  const result = { usage, startTokens, pressureTokens, guardUserSpans, candidates: candidates.length };
+  const maxRewriteRatio = isTurn && usage.tokens < pressureTokens ? resolveMaxRewriteRatio() : 0;
+  // Avoid writing and re-reading an entire deferred batch on every step.
+  // A required backup has a deterministic path. Optional backups can fall
+  // back to a different card, so price those after the storage check.
+  const preflight = maxRewriteRatio > 0 && state.releaseShadow && requireBackup;
+  const planned = preflight ? candidates.map(cut =>
+    renderCut(cut, shadowTarget(state.sessionId, cut.targetId, state.shadowPath).path, { recallEnabled })).filter(Boolean) : candidates;
+  if (!planned.length) return { ...result, reason: "evaluated" };
+  const quote = preflight && batchCost(items, planned, maxRewriteRatio);
+  if (quote?.reason === "cache_rewrite") return { ...result, ...quote };
+  const accepted = applyShadowGate(planned, (cut) => {
     const backup = state.releaseShadow
       ? rememberOriginal(cut, state.sessionId, state.shadowPath, { turnIndex: state.turnIndex, deferPrune: true })
       : { status: "unavailable" };
@@ -107,11 +147,13 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
     if (backup.status === "mismatch") state.excluded.add(cut.targetId);
     return backup;
   }, requireBackup).flatMap((cut) => {
-    const finished = cut.backup.path ? renderCut(cut, cut.backup.path, { recallEnabled }) : cut;
+    const finished = !preflight && cut.backup.path ? renderCut(cut, cut.backup.path, { recallEnabled }) : cut;
     return finished ? [finished] : [];
   });
   if (wroteBackup) pruneShadow(state.shadowPath, state.sessionId, state.turnIndex);
-  return { reason: "evaluated", usage, startTokens, pressureTokens, guardUserSpans, candidates: candidates.length, accepted };
+  if (!accepted.length) return { ...result, reason: "evaluated" };
+  const cost = quote && accepted.length === planned.length ? quote : batchCost(items, accepted, maxRewriteRatio);
+  return { ...result, ...cost, accepted: cost.reason === "cache_rewrite" ? [] : accepted };
 }
 
 export default function piLiveCompact(pi) {
@@ -214,8 +256,14 @@ export default function piLiveCompact(pi) {
       const penro = state.penro;
       if (items.length) penro.reconcile(items);
       if (!messages.length || protectedReason(ctx, messages)) return;
-      if ((deferStaleThreshold(event, penro.receipts) && hasRoom(messages, penro.window)) ||
-          phantomLengthThreshold(messages, penro.window)) {
+      // Pi resolves model overrides before preparing compaction. A model switch
+      // can leave the previous window in the last usage snapshot.
+      const window = ctx.model?.contextWindow ?? penro.window;
+      const compaction = event.preparation?.settings ?? event.compactionSettings ??
+        event.settings ?? ctx.compactionSettings;
+      const reserve = reserveTokens(ctx.model, compaction, penro.reserve);
+      if ((deferStaleThreshold(event, penro.receipts) && hasRoom(messages, window, reserve)) ||
+          phantomLengthThreshold(messages, window, reserve)) {
         log({ event: "defer_threshold" });
         return { cancel: true };
       }
@@ -305,6 +353,9 @@ export default function piLiveCompact(pi) {
         }
         const notice = penro.notice(items);
         refreshUi(ctx, state);
+        // Keep the reusable prefix intact. Joining adjacent checkpoints here
+        // would rewrite the preceding message whenever a new one appears.
+        // A separate request-only user message also preserves tool payloads.
         if (notice) return { messages: [...event.messages, { role: "user", content: notice, timestamp: Date.now() }] };
       } catch (error) {
         state.penro?.invalidate();
@@ -387,7 +438,7 @@ export default function piLiveCompact(pi) {
 
       if (isTurn && hybrid) {
         const results = event.toolResults ?? event.toolResultEntryIds.flatMap(id => byId.get(id) ?? []);
-        penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath));
+        penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath), event.messageEntryId);
       }
       const guard = protectedReason(ctx, [...items.map(item => item.message), event.message]);
       state.appendOnly = guard || undefined;
@@ -399,12 +450,12 @@ export default function piLiveCompact(pi) {
       if (isTurn && penro?.intent) return penro.commit(event, items, state);
       if (!config.localCut) return;
       const started = performance.now();
-      const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [] } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
-      const tails = accepted.length ? tailEstimates(items, accepted) : new Map();
+      const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [],
+        tails, tailTokens, netSaved, rewriteTokens, maxRewriteRatio } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
         startTokens: startTokens ?? null, pressureTokens: Number.isFinite(pressureTokens) ? pressureTokens : null,
-        guardUserSpans: guardUserSpans ?? null, candidates, accepted: accepted.length, tailTokens: tails.get(accepted[0]?.index),
+        guardUserSpans: guardUserSpans ?? null, candidates, accepted: accepted.length, tailTokens, netSaved, rewriteTokens, maxRewriteRatio,
         elapsedMs: performance.now() - started,
       });
       if (!accepted.length) return;
@@ -416,7 +467,7 @@ export default function piLiveCompact(pi) {
         });
       }
       if (penro) {
-        penro.invalidate();
+        penro.invalidateProjection();
         penro.proposed = { cuts: accepted.map(({ targetId, cardText, tokens, cardTokens }) =>
           ({ targetId, cardText, tokens, cardTokens })) };
       }

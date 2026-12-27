@@ -93,7 +93,7 @@ test("delayed offload rereads transfer a trial once within the experimental 256-
 test("phantom length requires short output, short thinking and projected headroom", () => {
   const check = (text, thinking, size = 100) => phantomLengthThreshold([{
     role: "assistant", stopReason: "length", content: [{ type: "text", text }, { type: "thinking", thinking }],
-  }], 10000, () => size);
+  }], 10000, 0, () => size);
   assert.ok(check("", ""));
   assert.ok(!check("x".repeat(64), ""));
   assert.ok(!check("", "x".repeat(1000)));

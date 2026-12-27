@@ -105,6 +105,23 @@ export function computeBashIngressThreshold(
 // LAYER 1: PURE OBJECTIVE INVENTORY (zero thresholds, zero tail cutoffs)
 // ============================================================================
 
+// Pi edits a whole source entry. A tool result can share its source with
+// another projected group even when the two group IDs differ. Independently
+// selectable groups must never claim the same source.
+export function safeFoldGroups(groups, eligible) {
+  const protectedSources = new Set(), seen = new Set(), candidates = [];
+  for (const group of groups) {
+    const allowed = group.complete && !group.maintenance && group.kind !== "user" &&
+      group.archivable !== false && eligible(group);
+    if (allowed) candidates.push(group);
+    for (const id of group.ids ?? [group.id]) {
+      if (!allowed || seen.has(id)) protectedSources.add(id);
+      seen.add(id);
+    }
+  }
+  return new Set(candidates.filter(g => !(g.ids ?? [g.id]).some(id => protectedSources.has(id))));
+}
+
 export function inventoryContext(nodes) {
   let activeUserIdx = -1;
   for (let i = nodes.length - 1; i >= 0; i--) {
@@ -124,13 +141,16 @@ export function inventoryContext(nodes) {
     const n = nodes[i];
     if (!n.complete) continue;
     if (n.kind === "summary") {
+      if (n.archivable === false) continue;
       summaryNodes.push(n);
       if (firstSummaryIdx < 0) firstSummaryIdx = i;
-    } else if (n.kind === "work") {
+    } else if (n.kind === "work" && !n.maintenance) {
       if (activeUserIdx >= 0 && i < activeUserIdx) {
+        if (n.archivable === false) continue;
         completedNodes.push(n);
         if (firstCompletedIdx < 0) firstCompletedIdx = i;
       } else {
+        // Even work too large to archive occupies a step in the active timeline.
         activeWorkNodes.push(n);
       }
     }
@@ -139,7 +159,7 @@ export function inventoryContext(nodes) {
   let postSummarySuffixTokens = 0;
   if (firstSummaryIdx >= 0) {
     for (let i = firstSummaryIdx + 1; i < nodes.length; i++) {
-      if (nodes[i].kind !== "summary") postSummarySuffixTokens += nodes[i].tokens;
+      if (nodes[i].kind !== "summary" || nodes[i].archivable === false) postSummarySuffixTokens += nodes[i].tokens;
     }
   }
 
@@ -147,7 +167,9 @@ export function inventoryContext(nodes) {
   let postDoneNonWorkTokens = 0;
   const startNonWork = firstCompletedIdx >= 0 ? firstCompletedIdx + 1 : Math.max(0, activeUserIdx);
   for (let i = startNonWork; i < nodes.length; i++) {
-    if (nodes[i].kind !== "work") postDoneNonWorkTokens += nodes[i].tokens;
+    // Active work, including oversized groups, is already in activeTotalTokens.
+    if (nodes[i].kind !== "work" || nodes[i].maintenance ||
+        (i < activeUserIdx && nodes[i].archivable === false)) postDoneNonWorkTokens += nodes[i].tokens;
   }
 
   return {
@@ -181,7 +203,7 @@ export class PolicyController {
   activeSplitUnlocked = false;
   foldAuthorized = false;
   foldOnlyLatch = false;
-  emergencyTailStartId;
+  emergencyTailCount;
 
   constructor(cfg) {
     this.cfg = cfg;
@@ -233,7 +255,7 @@ export class PolicyController {
     this.foldOnlyLatch = false;
     this.rentActive = 0;
     this.activeSplitUnlocked = false;
-    this.emergencyTailStartId = undefined;
+    this.emergencyTailCount = undefined;
     this.lastCliffHeadroom = undefined;
   }
 
@@ -279,15 +301,20 @@ export class PolicyController {
         this.rentDone = 0;
         this.rentActive = 0;
         this.activeSplitUnlocked = false;
-        this.emergencyTailStartId = undefined;
+        this.emergencyTailCount = undefined;
       }
     }
     this.lastUrgentHeadroom = undefined;
     this.lastCliffHeadroom = undefined;
   }
 
-  decide(nodes, latestTokens) {
-    const postCompactionCooldown = this.justCompacted;
+  onNoticeDelivered(decision) {
+    if (decision.urgent) this.lastUrgentHeadroom = decision.urgentHeadroom;
+  }
+
+  decide(nodes, latestTokens, { quiet = false, allowUrgent = true, minimumRelief = 0, deferNotice = false } = {}) {
+    // Keep observing growth and rent without consuming a suppressed trigger.
+    const postCompactionCooldown = this.justCompacted || quiet;
     this.justCompacted = false;
     const readHardCap = this.cfg.readHardCapTokens ?? POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
     const cw = this.cfg.cacheWriteMultiplier ?? 1;
@@ -313,6 +340,7 @@ export class PolicyController {
     let cumReload = 0;
     for (let k = 1; k <= nAct - 1; k++) {
       const node = inv.activeWorkNodes[k - 1];
+      if (node.archivable === false) continue;
       const stepsAgo = nAct - k; // 1 for immediately preceding step
       const q = Math.exp(-stepsAgo / tau);
       const reloadTok = Math.min(node.tokens, readHardCap);
@@ -329,16 +357,17 @@ export class PolicyController {
         expectedReworkActive = eRework;
       }
     }
-    const activeOlderNodes = inv.activeWorkNodes.slice(0, bestK);
+    const activeOlderNodes = inv.activeWorkNodes.slice(0, bestK).filter(n => n.archivable !== false);
     const protectedNodes = inv.activeWorkNodes.slice(bestK);
     const activeOlderTokens = activeOlderNodes.reduce((s, n) => s + n.tokens, 0);
-    const protectedTokens = protectedNodes.reduce((s, n) => s + n.tokens, 0);
+    const protectedTokens = inv.activeTotalTokens - activeOlderTokens;
 
     // --- 2. Pure Expected-Value Economic Triggers ---
-    const netDone = Math.max(0, inv.completedTokens - this.est.expectedSummaryOut(inv.completedTokens));
-    const netActiveOnly = Math.max(0, activeOlderTokens - this.est.expectedSummaryOut(activeOlderTokens));
+    const netWork = tokens => Math.max(0, tokens - this.est.expectedSummaryOut(tokens));
+    const netDone = netWork(inv.completedTokens);
+    const netActiveOnly = netWork(activeOlderTokens);
     const doneAndOlderTokens = inv.completedTokens + activeOlderTokens;
-    const netDoneAndOlder = Math.max(0, doneAndOlderTokens - this.est.expectedSummaryOut(doneAndOlderTokens));
+    const netDoneAndOlder = netWork(doneAndOlderTokens);
     const foldOut = this.est.expectedFoldOut(inv.summaryTokens);
     const { preset, lambda, rentCost } = this.settings;
     const netFold = inv.summaryTokens - foldOut;
@@ -443,7 +472,7 @@ export class PolicyController {
     // --- 3. Physical Hard-Window Valve vs Economic Pricing-Cliff Valve ---
     const hardHeadroom = this.cfg.usableWindow - latestTokens;
     const hardUrgent =
-      hardHeadroom <= brakingMargin &&
+      allowUrgent && hardHeadroom <= brakingMargin &&
       (this.lastUrgentHeadroom === undefined ||
         hardHeadroom <= this.lastUrgentHeadroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90)) ||
         hardHeadroom <= gMax + POLICY_PRIORS.USER_TURN_PADDING);
@@ -452,7 +481,7 @@ export class PolicyController {
     const cliffMult = this.cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT;
     const cliffHeadroom = cliff !== undefined ? cliff - latestTokens : Infinity;
     const cliffEligible =
-      cliff !== undefined &&
+      !quiet && cliff !== undefined &&
       cliff < this.cfg.usableWindow &&
       cliffMult > 1 &&
       cliffHeadroom <= brakingMargin &&
@@ -461,102 +490,82 @@ export class PolicyController {
 
     let mode = "none";
     let selected = [];
-    let protectedTailStartId = protectedNodes[0]?.id;
     let piggybackFold = false;
     let emergencyTailRelaxed = false;
-
+    let urgentSummaries;
     if (hardUrgent) {
       const neededRelief = Math.max(
-        gP90,
+        minimumRelief, gP90,
         latestTokens - (this.cfg.usableWindow - brakingMargin) + POLICY_PRIORS.USER_TURN_PADDING,
       );
-      if (netDone >= neededRelief) {
-        mode = "urgent";
-        selected = inv.completedNodes;
-        protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
-        this.rentDone = 0;
-      } else if (netDoneAndOlder >= neededRelief) {
-        mode = "urgent";
-        this.activeSplitUnlocked = true;
-        selected = [...inv.completedNodes, ...activeOlderNodes];
-        protectedTailStartId = protectedNodes[0]?.id;
-        this.rentDone = 0;
-        this.rentActive = 0;
-      } else if (netDoneAndOlder > 0 && inv.summaryCount >= 2 && netDoneAndOlder + mixedNet >= neededRelief) {
-        // Combine unprotected work + summary fold BEFORE relaxing working-memory protection!
-        mode = "urgent";
-        if (activeOlderTokens > 0) this.activeSplitUnlocked = true;
-        selected = [...inv.completedNodes, ...activeOlderNodes];
-        protectedTailStartId = protectedNodes[0]?.id;
-        piggybackFold = true;
-        this.foldAuthorized = true;
-        this.foldOnlyLatch = false;
-        this.rentDone = 0;
-        this.rentActive = 0;
-        this.rentSummary = this.rentMixed = 0;
-      } else {
-        let emergencyPool;
-        let emergencyTailStart;
-        let emergencyNet = 0;
-        if (protectedNodes.length > 1) {
-          const pool = [...inv.completedNodes, ...activeOlderNodes];
-          let gross = doneAndOlderTokens;
-          let peel = 0;
-          while (peel < protectedNodes.length - 1 && gross - this.est.expectedSummaryOut(gross) < neededRelief) {
-            pool.push(protectedNodes[peel]);
-            gross += protectedNodes[peel].tokens;
-            peel++;
+      // Keep the inventory intact for rent and recency. Pi prices each
+      // alternative as one executable grant, including mixed checkpoints.
+      // The projection, estimator and active timeline are fixed for this
+      // decision only. Each successive offer can expose more of the tail.
+      const memo = { runs: new Map(), views: new Map() };
+      const offer = (work, summaries = []) => {
+        if (this.cfg.planUrgentWork) return this.cfg.planUrgentWork(nodes, work, this.est, summaries, this.cfg, memo);
+        const workNet = netWork(work.reduce((sum, n) => sum + n.tokens, 0));
+        return { work, summaries, relief: workNet + (summaries.length ? (work.length ? mixedNet : netFold) : 0) };
+      };
+      let choice = offer(inv.completedNodes);
+      const pool = [...inv.completedNodes, ...activeOlderNodes];
+      if (choice.relief < neededRelief && activeOlderNodes.length) {
+        const combined = offer(pool);
+        if (combined.relief > choice.relief) choice = combined;
+      }
+      if (choice.relief < neededRelief) {
+        const fold = inv.summaryCount >= 2 ? offer([], inv.summaryNodes) : { relief: 0 };
+        const withSummaries = candidate => {
+          if (!candidate.relief || candidate.relief >= neededRelief || !fold.relief) return candidate;
+          // Standalone winners can crowd out a better mixed window. Give
+          // the planner the full eligible pool, up to this tail boundary.
+          const mixed = offer(pool, inv.summaryNodes);
+          return mixed.work.length && mixed.relief > candidate.relief ? mixed : candidate;
+        };
+        // Try sharing the grant before exposing any protected work.
+        choice = withSummaries(choice);
+        if (choice.relief < neededRelief) {
+          let emergency = choice;
+          for (let i = 0; i < protectedNodes.length - 1 && emergency.relief < neededRelief; i++) {
+            const node = protectedNodes[i];
+            if (node.archivable === false) continue;
+            pool.push(node);
+            // A new group can join a previously unprofitable run, or be
+            // separated from the current best offer by an archive barrier.
+            const work = offer(pool);
+            const next = fold.relief >= neededRelief ? work : withSummaries(work);
+            if (next.relief > emergency.relief) emergency = next;
           }
-          const net = Math.max(0, gross - this.est.expectedSummaryOut(gross));
-          if (net > 0) {
-            emergencyPool = pool;
-            emergencyTailStart = protectedNodes[peel]?.id;
-            emergencyNet = net;
+          if (fold.relief > emergency.relief && (fold.relief >= neededRelief || !emergency.relief)) {
+            choice = fold;
+          } else if (emergency.relief > choice.relief) {
+            emergencyTailRelaxed = true;
+            choice = emergency;
           }
         }
-        if (
-          inv.summaryCount >= 2 &&
-          netFold >= neededRelief &&
-          netFold > Math.max(emergencyNet, netDoneAndOlder)
-        ) {
-          mode = "fold";
-          selected = inv.summaryNodes;
-          this.foldAuthorized = true;
-          this.rentSummary = this.rentMixed = 0;
-        } else if (emergencyPool && emergencyNet > netDoneAndOlder) {
+      }
+      if (choice.relief > 0 && choice.relief >= minimumRelief) {
+        urgentSummaries = choice.summaries;
+        if (choice.work.length) {
           mode = "urgent";
-          emergencyTailRelaxed = true;
-          this.activeSplitUnlocked = true;
-          this.emergencyTailStartId = emergencyTailStart;
-          selected = emergencyPool;
-          protectedTailStartId = emergencyTailStart;
+          selected = choice.work;
           this.rentDone = 0;
-          this.rentActive = 0;
-          if (emergencyNet < neededRelief && inv.summaryCount >= 2 && mixedNet > 0) {
-            piggybackFold = true;
-            this.foldAuthorized = true;
-            this.rentSummary = this.rentMixed = 0;
+          const last = inv.activeWorkNodes.lastIndexOf(selected.at(-1));
+          if (last >= 0) {
+            this.activeSplitUnlocked = true;
+            this.rentActive = 0;
           }
-        } else if (netDoneAndOlder > 0) {
-          mode = "urgent";
-          if (activeOlderTokens > 0) this.activeSplitUnlocked = true;
-          selected = [...inv.completedNodes, ...activeOlderNodes];
-          protectedTailStartId = protectedNodes[0]?.id;
-          this.rentDone = 0;
-          this.rentActive = 0;
-          if (netDoneAndOlder < neededRelief && inv.summaryCount >= 2 && mixedNet > 0) {
-            piggybackFold = true;
-            this.foldAuthorized = true;
-            this.rentSummary = this.rentMixed = 0;
-          }
-        } else if (inv.summaryCount >= 2 && netFold > 0) {
+          piggybackFold = urgentSummaries.length > 0;
+        } else {
           mode = "fold";
-          selected = inv.summaryNodes;
+          selected = urgentSummaries;
+        }
+        if (urgentSummaries.length) {
           this.foldAuthorized = true;
           this.rentSummary = this.rentMixed = 0;
         }
       }
-      if (mode !== "none") this.lastUrgentHeadroom = hardHeadroom;
     }
 
     if (mode === "none" && cliffEligible && cliff !== undefined) {
@@ -569,13 +578,11 @@ export class PolicyController {
       if (tryCliff(netDone, lambda * cFixDone)) {
         mode = "cliff";
         selected = inv.completedNodes;
-        protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
         this.rentDone = 0;
       } else if (tryCliff(netDoneAndOlder, activeTotalCost)) {
         mode = "cliff";
         this.activeSplitUnlocked = true;
         selected = [...inv.completedNodes, ...activeOlderNodes];
-        protectedTailStartId = protectedNodes[0]?.id;
         this.rentDone = 0;
         this.rentActive = 0;
       } else if (inv.summaryCount >= 2 && tryCliff(netFold, cFixFold)) {
@@ -591,7 +598,6 @@ export class PolicyController {
       if (doneDue) {
         mode = "done";
         selected = inv.completedNodes;
-        protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
         this.rentDone = 0;
         if (canPiggyback(inv.completedTokens, suffixDone)) {
           piggybackFold = true;
@@ -610,7 +616,6 @@ export class PolicyController {
         mode = "active";
         this.activeSplitUnlocked = true;
         selected = [...inv.completedNodes, ...activeOlderNodes];
-        protectedTailStartId = protectedNodes[0]?.id;
         this.rentDone = 0;
         this.rentActive = 0;
         if (canPiggyback(doneAndOlderTokens, suffixActive)) {
@@ -626,35 +631,36 @@ export class PolicyController {
       }
     }
 
-    const removableTokens = selected.reduce((s, n) => s + n.tokens, 0);
-    const shouldNotify = mode !== "none" && selected.length > 0 && removableTokens > 0;
-    const candidateIds = shouldNotify ? selected.map((n) => n.id) : [];
-
-    const stateTailStartId = this.activeSplitUnlocked
-      ? (this.emergencyTailStartId ?? protectedNodes[0]?.id)
-      : (activeOlderNodes[0]?.id ?? protectedNodes[0]?.id);
-    const effectiveTailStartId = shouldNotify && mode !== "fold" ? protectedTailStartId : stateTailStartId;
-    const authorizedWorkNodes = this.activeSplitUnlocked
-      ? [
-          ...inv.completedNodes,
-          ...activeOlderNodes,
-          ...(this.emergencyTailStartId
-            ? protectedNodes.slice(
-                0,
-                Math.max(
-                  0,
-                  protectedNodes.findIndex((n) => n.id === this.emergencyTailStartId),
-                ),
-              )
-            : []),
-        ]
-      : inv.completedNodes;
     if (mode === "fold") this.foldOnlyLatch = true;
     else if (mode !== "none") this.foldOnlyLatch = false;
 
-    const authorizedWorkIds = this.foldOnlyLatch ? [] : authorizedWorkNodes.map((n) => n.id);
-    const authorizedSummaryIds =
-      this.foldAuthorized && inv.summaryCount >= 2 ? inv.summaryNodes.map((n) => n.id) : [];
+    // A fresh decision supersedes earlier emergency unlocks. Only a silent
+    // decision (e.g. a retry) needs the previously unlocked prefix.
+    let work = selected;
+    if (this.foldOnlyLatch) work = [];
+    else if (mode === "none") {
+      // A solo maintenance call leaves the active work timeline unchanged.
+      // Its protected suffix may start with an ID also used in the prefix.
+      const boundary = nAct - (this.emergencyTailCount ?? nAct);
+      const count = this.activeSplitUnlocked ? Math.max(bestK, boundary) : 0;
+      work = [...inv.completedNodes, ...inv.activeWorkNodes.slice(0, count).filter(n => n.archivable !== false)];
+    }
+    const summaries = urgentSummaries ?? (this.foldAuthorized && inv.summaryCount >= 2 ? inv.summaryNodes : []);
+    const candidates = new Set([...work, ...summaries]);
+    const safe = safeFoldGroups(nodes, g => candidates.has(g));
+    work = work.filter(g => safe.has(g));
+    // The number of removable groups is not an index into the full timeline.
+    const activeCount = inv.activeWorkNodes.lastIndexOf(work.at(-1)) + 1;
+    const effectiveTail = inv.activeWorkNodes.slice(activeCount);
+    if (mode !== "none") this.emergencyTailCount = emergencyTailRelaxed ? effectiveTail.length : undefined;
+    const tailStart = effectiveTail[0] ?? nodes.slice(nodes.findLastIndex(n => n.kind === "user") + 1)
+      .find(n => n.maintenance);
+    selected = selected.filter(g => safe.has(g));
+    const removableTokens = selected.reduce((s, n) => s + n.tokens, 0);
+    const shouldNotify = mode !== "none" && removableTokens > 0;
+    const candidateIds = shouldNotify ? selected.map(n => n.id) : [];
+    const authorizedWorkIds = work.map(g => g.id);
+    const authorizedSummaryIds = summaries.filter(g => safe.has(g)).map(g => g.id);
     const authorizedIds =
       mode === "fold" || this.foldOnlyLatch
         ? authorizedSummaryIds
@@ -667,13 +673,15 @@ export class PolicyController {
       shouldNotify,
       mode: shouldNotify ? mode : "none",
       urgent: shouldNotify && hardUrgent,
+      urgentHeadroom: shouldNotify && hardUrgent ? hardHeadroom : undefined,
       piggybackFold: shouldNotify && piggybackFold,
       emergencyTailRelaxed,
       tauSteps: +tau.toFixed(2),
       brakingMargin,
-      protectedCount: protectedNodes.length,
-      protectedTokens,
-      activeOlderTokens,
+      protectedCount: effectiveTail.length,
+      protectedTokens: effectiveTail.reduce((sum, n) => sum + n.tokens, 0),
+      activeOlderTokens: inv.activeWorkNodes.slice(0, activeCount)
+        .reduce((sum, n) => sum + (n.archivable === false ? 0 : n.tokens), 0),
       inventory: inv,
       removableTokens: shouldNotify ? removableTokens : 0,
       candidateIds,
@@ -682,10 +690,13 @@ export class PolicyController {
       authorizedSummaryIds,
       foldOnlyAuthorized: mode === "fold" || this.foldOnlyLatch,
       allowedUpToId,
-      protectedTailStartId: effectiveTailStartId,
+      protectedTailStartId: tailStart?.id,
       notice: "",
     };
     decision.notice = renderDecisionNotice(decision);
+    // Standalone callers receive this notice directly. Pi first checks the
+    // rendered grant, retry scope and post-fold minimum in the session.
+    if (!deferNotice) this.onNoticeDelivered(decision);
     return decision;
   }
 }
@@ -729,7 +740,8 @@ export function deletionBoundaryError(decision, requestedIds) {
     else if (workSet.has(id)) reqWork.push(id);
     else return "Protected fold range";
   }
-  return sequenceError(summaries, reqSum, "summary") ?? sequenceError(work, reqWork, "work");
+  return sequenceError(decision.order?.summary ?? summaries, reqSum, "summary") ??
+    sequenceError(decision.order?.work ?? work, reqWork, "work");
 }
 
 export function validateDeletionBoundary(decision, requestedIds) {

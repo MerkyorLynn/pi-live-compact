@@ -5,33 +5,39 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Drive the actual SDK with a loopback provider. No model or account required.
+// Drive the actual SDK with the same SSE fixture over loopback or in memory.
 export async function checkSession(core, root) {
   const requests = [];
-  const provider = createServer(async (req, res) => {
-    let input = "";
-    for await (const chunk of req) input += chunk;
-    const body = JSON.parse(input);
+  function respond(body) {
     requests.push(body);
     const n = requests.length;
     const notice = body.messages.find(m => JSON.stringify(m.content).includes("<live_compact_notice>"));
-    const start_id = /(r[a-f0-9]+) \(\d+ tokens/.exec(JSON.stringify(notice))?.[1];
+    const start_id = /Completed ranges: (r[a-f0-9-]+(?:\.\.r[a-f0-9-]+)?) \(\d+ tokens/.exec(JSON.stringify(notice))?.[1];
     if (n === 2) console.log("SDK notice", Boolean(notice), "parsed ID", Boolean(start_id));
-    const change = { start_id, text: "Earlier step completed successfully." };
-    const delta = n === 2 && start_id ? {
-      role: "assistant", tool_calls: [{ index: 0, id: "fold-real", type: "function",
+    const change = n === 5 ? { start_id } : { start_id, text: "Earlier step completed successfully." };
+    const delta = [2, 5, 6].includes(n) && start_id ? {
+      role: "assistant", tool_calls: [{ index: 0, id: "fold-real-" + n, type: "function",
         function: { name: "live_compact_context", arguments: JSON.stringify({ action: "fold", changes: [change] }) } }],
-    } : { role: "assistant", content: n === 1 ? "historical work\n".repeat(4000) : "DONE" };
+    } : { role: "assistant", content: n === 1 || n === 4 ? "historical work\n".repeat(4000) : "DONE" };
     const chunk = fields => "data: " + JSON.stringify({ id: "chatcmpl-" + n, object: "chat.completion.chunk",
       created: 1700000000, model: "fixture", ...fields }) + "\n\n";
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(chunk({ choices: [{ index: 0, delta, finish_reason: null }] })
+    return chunk({ choices: [{ index: 0, delta, finish_reason: null }] })
       + chunk({ choices: [{ index: 0, delta: {}, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }],
-        usage: { prompt_tokens: 98000, completion_tokens: 40, total_tokens: 98040 } }) + "data: [DONE]\n\n");
-  });
-  provider.listen(0, "127.0.0.1");
-  await once(provider, "listening");
-  const baseUrl = "http://127.0.0.1:" + provider.address().port + "/v1";
+        usage: { prompt_tokens: 98000, completion_tokens: 40, total_tokens: 98040 } }) + "data: [DONE]\n\n";
+  }
+  const headers = { "Content-Type": "text/event-stream" };
+  let provider, baseUrl = "http://example.invalid/v1";
+  if (process.env.npm_config_offline !== "true") {
+    provider = createServer(async (req, res) => {
+      let input = "";
+      for await (const chunk of req) input += chunk;
+      res.writeHead(200, headers);
+      res.end(respond(JSON.parse(input)));
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    baseUrl = "http://127.0.0.1:" + provider.address().port + "/v1";
+  }
   let session;
   const previousStatus = process.env.PI_LIVE_COMPACT_STATUS;
   try {
@@ -51,6 +57,11 @@ export async function checkSession(core, root) {
     const runtime = await ModelRuntime.create({ modelsPath, credentials: AuthStorage.inMemory({
       fixture: { type: "api_key", key: "offline" },
     }), refreshOnCreate: false });
+    if (!provider) {
+      const stream = runtime.streamSimple.bind(runtime);
+      const fetch = async (...args) => new Response(respond(await new Request(...args).json()), { headers });
+      runtime.streamSimple = (model, context, options) => stream(model, context, { ...options, fetch });
+    }
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager,
       additionalExtensionPaths: [fileURLToPath(new URL("../src/extension.js", import.meta.url))],
@@ -122,11 +133,26 @@ export async function checkSession(core, root) {
     assert.ok(!JSON.stringify(entries).includes("<live_compact_notice>"));
     const reopened = SessionManager.open(manager.getSessionFile()).buildSessionProjection();
     assert.ok(JSON.stringify(reopened.messages).includes("<penro_directory>"));
+
+    // Exercise Pi's pre-execute validator, then correct the same scoped
+    // invitation under pressure using the real AgentSession turn hooks.
+    await session.prompt("Complete another step.");
+    await session.prompt("Start the final task.");
+    const results = manager.getEntries().filter(e => e.message?.toolName === "live_compact_context");
+    assert.equal(requests.length, 7, "Expected one schema failure and one successful retry");
+    assert.equal(results.length, 3);
+    assert.equal(results[1].message.isError, true);
+    assert.match(JSON.stringify(results[1].message.content), /text/);
+    assert.ok(!results[2].message.isError);
+    const offered = n => requests[n - 1].messages.at(-1).content.match(/Completed ranges: (.+)/)?.[1];
+    assert.ok(offered(5));
+    assert.equal(offered(6), offered(5));
+    assert.equal(manager.getEntries().filter(e => e.type === "context_edit").length, 2);
   } finally {
     if (previousStatus === undefined) delete process.env.PI_LIVE_COMPACT_STATUS;
     else process.env.PI_LIVE_COMPACT_STATUS = previousStatus;
     session?.dispose();
-    provider.closeAllConnections();
-    provider.close();
+    provider?.closeAllConnections();
+    provider?.close();
   }
 }

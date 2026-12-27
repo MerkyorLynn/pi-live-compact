@@ -4,7 +4,7 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-[中文](README.md) · v0.3.3
+[中文](README.md) · v0.3.4
 
 Pi Live Compact archives long tool results, trims finished tasks, and invites the model to summarize earlier work when the expected savings justify a rewrite. Pi keeps the original session history and handles native compaction near the context limit.
 
@@ -48,6 +48,12 @@ Signed or redacted Pi replay blocks protect earlier messages from edits. Cuts al
 
 `latest` counts each archive source once per user turn. Pages, aliases, catalogs and empty searches add no extra feedback. After an evaluated turn without an archive miss, the miss weight and excess reuse horizon each fall by 10%. Idle turns have no effect.
 
+## Limit cache rewrites
+
+Below the pressure threshold, L2 defers a turn-end batch if the estimated suffix rewrite exceeds **8 times the net tokens saved**. The estimate counts the suffix once, from the first replacement card to the end, including later cards at their new sizes. It includes shell output, branch and compaction summaries, custom messages and retained images (1,200 tokens each). Excluded shell commands cost zero. Unknown message shapes defer the cut while the gate is active. For example, a batch saving 1,000 tokens can rewrite up to 8,000 tokens. A deferred batch remains eligible for a later turn.
+
+Set `PI_LIVE_COMPACT_MAX_REWRITE_RATIO` to a positive number to change the multiplier or `0` to disable the gate. At or above the pressure threshold (`PI_LIVE_COMPACT_PRESSURE`), normal cut protections still apply and the ratio no longer delays cuts.
+
 ## Fold a range
 
 When a fold notice appears, the model can call `live_compact_context` alone with action `fold` or `replace`. For a range `A..B`, use `{"start_id":"A","end_id":"B"}` with both endpoints included. For a single group, omit `end_id`.
@@ -61,11 +67,23 @@ When a fold notice appears, the model can call `live_compact_context` alone with
 }
 ```
 
-The IDs above are examples. Copy IDs from the current notice. With `end_id` omitted, `"start_id":"r4a1f23bc..r73bc20ab"` selects the same range. Every group in it must be listed, adjacent, of the same type, and within the same user turn.
+The IDs above are examples. With `end_id` omitted, `"start_id":"r4a1f23bc..r73bc20ab"` selects the same range. Each notice lists up to eight separate blocks within an estimated 800 tokens. A range includes all intervening groups of the same kind in one user turn. Use one summary per block. Split changes at block boundaries and leave the protected tail intact. A rejected range identifies the blocking group and gives a split hint.
+
+L3 prices the checkpoint with its actual directory. Archives split at complete group boundaries to fit 8 MiB of UTF-8 JSON each. A single group over the limit stays intact and logs `fold_excluded`. Experimental revision-only notices list individual summary IDs. For a merge with explicit deletions, keep one recipient per affected pool (completed work, active work or summaries). Only that checkpoint gets the deleted entries’ archive links and savings.
+
+Notices appear only in the outgoing request. A usage refresh on the same step and projection repeats the same decision. Continuing without folding pauses ordinary notices for 8, then 16, then 32 requests, capped at 32. Even a newly urgent notice waits four requests after an ignored ordinary offer. A successful solo `find` counts toward this backoff and keeps the original scope available silently for one more step. A new user turn, a confirmed fold or native compaction resets the skip count.
+
+A rejected fold, including a schema error, gets at most one immediate retry for unchanged, still-authorized groups. Two consecutive rejections pause folding for the rest of the turn. If the user starts another turn immediately, seven quiet requests remain after the second failed step completes.
+
+After Pi confirms a fold, ordinary notices pause for eight requests. An emergency can interrupt this pause only if projected savings after the checkpoint and maintenance exchange reach 256 tokens. Maintenance-only tool exchanges cannot trigger another fold. Pi’s native compaction remains independent of these timers. Explicit merges can combine adjacent summaries. Reading context preserves existing message boundaries and the cached prefix.
+
+## Verification
+
+Run `npm test` for the unit and integration suite. `npm run test:compat` checks pinned and current Pi hosts, including offline payloads for Anthropic, OpenAI Completions, OpenAI Responses and Google. With cached hosts, `npm_config_offline=true npm run test:compat` tests the pinned and cached Pi 1.x versions with an in-memory event stream and skips the registry lookup.
 
 ## Benchmarks
 
-Latest **v0.3.3** dual-track Paper §4.2 (`arXiv:2612.27532` Table 3, STEP-5, native `1M` + `275K`, 612 runs: `1M` LongDS-145 `27.59% → 49.66%` (`+22.07 pp`, `+32` solved, `99.53%` KV, `0` native compactions); `275K` LongDS-145 `37.24% → 45.52%` (`+8.28 pp`)) and frontend/backend full-matrix runs. See the [Chinese README](README.md) for detailed test conditions, caveats, and earlier results.
+The **v0.3.3** Paper §4.2 benchmark (`arXiv:2612.27532` Table 3) covered 612 STEP-5 runs across native `1M` and `275K` windows. LongDS-145 rose from `27.59%` to `49.66%` at `1M` (`+22.07 pp`, `+32` solved, `99.53%` KV, `0` native compactions) and from `37.24%` to `45.52%` at `275K` (`+8.28 pp`). See the [Chinese README](README.md) for test conditions, React-8 regressions, and earlier frontend and backend results.
 
 ![Pi Live Compact v0.3.3 Paper §4.2 dual-track benchmark (1M & 275K)](docs/benchmark-pi-v033-paper-1m-275k.png)
 
