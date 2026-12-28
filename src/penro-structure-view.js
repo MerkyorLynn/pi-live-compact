@@ -2,6 +2,98 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted to Pi messages and Shadow.
 import { estimateTokens as tokens } from "./plan.mjs";
 const lex = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g;
+
+// Sticky matching stops at an unfinished string. One character of lookahead
+// makes an over-budget number or literal overflow even if its prefix is valid.
+const previewLex = new RegExp("\\s*(" + lex.source + ")", "gy");
+function* previewTokens(source, limit) {
+  let depth = 0;
+  for (const match of source.slice(0, limit + 1).matchAll(previewLex)) {
+    const end = match.index + match[0].length;
+    if (end > limit) break;
+    const token = match[1];
+    if (token === "{" || token === "[") depth++;
+    if (token === "}" || token === "]") depth--;
+    yield { token, depth, end };
+  }
+}
+
+const PARTIAL = "[partial]";
+const PARTIAL_SUFFIX = " " + PARTIAL;
+
+function partialPreview(prefix, limit) {
+  if (prefix) return prefix + PARTIAL_SUFFIX;
+  return limit >= PARTIAL.length ? PARTIAL : "";
+}
+
+export function jsonPreview(source, limit) {
+  // A complete value can use the entire budget. Keep a separate boundary
+  // for a partial value so the marker never displaces part of a token.
+  let end = 0;
+  for (const item of previewTokens(source, limit)) {
+    if (!item.depth) return source.slice(0, item.end);
+    if (item.end <= limit - PARTIAL_SUFFIX.length) end = item.end;
+  }
+  return partialPreview(source.slice(0, end), limit);
+}
+
+export function previewKeys(object) {
+  const limit = 500;
+  let keys = "", end = 0;
+  for (const [i, key] of Object.keys(object).entries()) {
+    const separator = i ? ", " : "";
+    if (i === 32 || keys.length + separator.length + key.length > limit) {
+      return partialPreview(keys.slice(0, end), limit);
+    }
+    keys += separator + key;
+    if (keys.length <= limit - PARTIAL_SUFFIX.length) end = keys.length;
+  }
+  return keys;
+}
+
+// JSON.parse has validated the input. Bound the search for the value as
+// well as the preview itself, including the lexer's one-character lookahead.
+export function jsonValuePreview(text, limit, from = 0) {
+  const offset = text.slice(from, from + limit).search(/\S/);
+  if (offset < 0) return partialPreview("", limit);
+  const start = from + offset;
+  return jsonPreview(text.slice(start, start + limit + 1), limit);
+}
+
+// Walk back from the closing bracket. Commas inside strings or nested
+// containers cannot start the last element. Never scan the unbounded middle.
+function lastElement(text, open, count, limit) {
+  const tail = text.slice(-2 * limit).trimEnd();
+  let depth = 0, quoted = false;
+  for (let i = tail.length - 2; i >= 0; i--) {
+    const char = tail[i];
+    if (char === '"') {
+      const quote = i;
+      while (i > 0 && tail[i - 1] === "\\") i--;
+      if ((quote - i) % 2 === 0) quoted = !quoted;
+    } else if (!quoted) {
+      if (char === "]" || char === "}") depth++;
+      if (char === "[" || char === "{") depth--;
+      if (char === "," && !depth) return jsonValuePreview(tail, limit, i + 1);
+    }
+  }
+  // A long last element may start near the front instead. Only trust a
+  // top-level comma when the validated array length proves it is the last.
+  if (open < 0) return PARTIAL;
+  const head = text.slice(open + 1, open + 1 + 2 * limit + 1);
+  for (const { token, depth, end } of previewTokens(head, 2 * limit)) {
+    if (!depth && token === "," && --count === 1) return jsonValuePreview(text, limit, open + 1 + end);
+  }
+  return PARTIAL;
+}
+
+export function jsonArraySamples(text, count) {
+  const limit = 500;
+  const open = text.slice(0, limit).search(/\S/);
+  const first = open < 0 ? PARTIAL : jsonValuePreview(text, limit, open + 1);
+  return [first, count === 1 ? first : lastElement(text, open, count, limit)];
+}
+
 function pretty(text) {
   if (!/^\s*[\[{]/.test(text)) return text;
   try {

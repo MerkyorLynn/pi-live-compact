@@ -474,8 +474,10 @@ function groupTitle(group) {
   return cue(calls(group.messages[0])[0]?.name ?? textOf(group.messages[0].content));
 }
 
+const rangeLabel = (start, end) => start === end ? start : start + ".." + end;
+
 function noticeEntry(first, last, tokens, title) {
-  const ids = first === last ? first.id : first.id + ".." + last.id;
+  const ids = rangeLabel(first.id, last.id);
   return `${ids} (${tokens} tokens, ${first.kind}${title ? ": " + title : ""})`;
 }
 
@@ -513,7 +515,9 @@ export function makeGrant(groups, decision, tier, prior, log, est) {
   const visible = id => spans.has(id);
   return {
     relief,
-    ranges: shown.map(({ kind, tokens, minimum }) => ({ kind, tokens, minimum })),
+    ranges: shown.map(({ kind, tokens, minimum, groups }) => ({
+      kind, tokens, minimum, startId: groups[0].id, endId: groups.at(-1).id,
+    })),
     user, spans, blocks, revisionOnly: decision.revisionOnly, preset: tier.preset, notice,
     decision: {
       mode: decision.mode, foldOnlyAuthorized: decision.foldOnlyAuthorized,
@@ -551,6 +555,26 @@ function blockingReason(group, kind, spans) {
   if (spans.get(group.id) !== fingerprint(group)) return "stale group";
 }
 
+function largestBlockHint(groups, grant, safe) {
+  // Recheck whole listed blocks in their original order, including interior
+  // groups that may have disappeared or changed since the invitation.
+  if (!grant.ranges?.length || !grant.blocks) return "";
+  const members = grant.ranges.map(() => []);
+  for (const [id, index] of grant.blocks) members[index]?.push(id);
+  const candidates = grant.ranges.toSorted((a, b) => b.tokens - a.tokens);
+  for (const { startId, endId, kind, tokens } of candidates) {
+    const ids = members[grant.blocks.get(startId)];
+    if (ids?.[0] !== startId || ids.at(-1) !== endId) continue;
+    const start = groups.findIndex(g => g.id === startId);
+    if (start < 0 || start + ids.length >= groups.length || deletionBoundaryError(grant.decision, ids)) continue;
+    if (ids.every((id, i) => {
+      const g = groups[start + i];
+      return g.id === id && safe.has(g) && !blockingReason(g, kind, grant.spans);
+    })) return ` Largest legal block: ${rangeLabel(startId, endId)} (~${tokens} tokens).`;
+  }
+  return "";
+}
+
 export function planFold(groups, grant, changes) {
   if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES) throw Error("Expected 1–8 changes");
   changes = changes.map(normalizeRange);
@@ -584,11 +608,13 @@ export function planFold(groups, grant, changes) {
     for (const g of span) {
       const reason = blockingReason(g, span[0].kind, grant.spans) || (!safe.has(g) && "protected source");
       if (reason) {
-        throw Error(`Protected range ${start_id}..${end_id} blocked by ${g.id} (${reason}). Split around it and submit separate changes for separate listed entries.`);
+        throw Error(`Protected range ${start_id}..${end_id} blocked by ${g.id} (${reason}). Split around it and submit separate changes for separate listed entries.` +
+          largestBlockHint(groups, grant, safe));
       }
     }
     if (grant.blocks?.get(start_id) !== grant.blocks?.get(end_id)) {
-      throw Error(`Range ${start_id}..${end_id} crosses listed blocks. Split at the archive or revision boundary.`);
+      throw Error(`Range ${start_id}..${end_id} crosses listed blocks. Split at the archive or revision boundary.` +
+        largestBlockHint(groups, grant, safe));
     }
     // An intervening unselected summary is not part of either deletion boundary.
     const error = deletionBoundaryError(grant.decision, span.map(g => g.id));

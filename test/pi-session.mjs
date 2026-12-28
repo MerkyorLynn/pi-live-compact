@@ -12,13 +12,13 @@ export async function checkSession(core, root) {
     requests.push(body);
     const n = requests.length;
     const notice = body.messages.find(m => JSON.stringify(m.content).includes("<live_compact_notice>"));
-    const start_id = /Completed ranges: (r[a-f0-9-]+(?:\.\.r[a-f0-9-]+)?) \(\d+ tokens/.exec(JSON.stringify(notice))?.[1];
+    const start_id = /(?:Completed ranges: |, )(r[a-f0-9-]+(?:\.\.r[a-f0-9-]+)?) \(\d+ tokens/.exec(JSON.stringify(notice))?.[1];
     if (n === 2) console.log("SDK notice", Boolean(notice), "parsed ID", Boolean(start_id));
-    const change = n === 5 ? { start_id } : { start_id, text: "Earlier step completed successfully." };
-    const delta = [2, 5, 6].includes(n) && start_id ? {
+    const change = [5, 9, 10].includes(n) ? { start_id } : { start_id, text: "Earlier step completed successfully." };
+    const delta = [2, 5, 6, 9, 10].includes(n) && start_id ? {
       role: "assistant", tool_calls: [{ index: 0, id: "fold-real-" + n, type: "function",
         function: { name: "live_compact_context", arguments: JSON.stringify({ action: "fold", changes: [change] }) } }],
-    } : { role: "assistant", content: n === 1 || n === 4 ? "historical work\n".repeat(4000) : "DONE" };
+    } : { role: "assistant", content: [1, 4, 8].includes(n) ? "historical work\n".repeat(4000) : "DONE" };
     const chunk = fields => "data: " + JSON.stringify({ id: "chatcmpl-" + n, object: "chat.completion.chunk",
       created: 1700000000, model: "fixture", ...fields }) + "\n\n";
     return chunk({ choices: [{ index: 0, delta, finish_reason: null }] })
@@ -148,6 +148,26 @@ export async function checkSession(core, root) {
     assert.ok(offered(5));
     assert.equal(offered(6), offered(5));
     assert.equal(manager.getEntries().filter(e => e.type === "context_edit").length, 2);
+
+    // Two consecutive validation failures pause folding, including across a
+    // new user turn while the step cooldown is active.
+    await command("statusbar on");
+    await command("panel on");
+    notifications.length = 0;
+    await session.prompt("Complete one more step.");
+    await session.prompt("Try the next task.");
+    assert.equal(requests.length, 11);
+    assert.ok(offered(9));
+    assert.equal(offered(10), offered(9));
+    assert.doesNotMatch(JSON.stringify(requests[10].messages), /<live_compact_notice>/);
+    assert.match(status.at(-1), /L3-paused/);
+    assert.match(widgets.get("live-compact")[0], /L3-paused/);
+    await session.prompt("Continue.");
+    assert.match(status.at(-1), /L3-paused/);
+    const warnings = notifications.filter(text => text.includes("/compact"));
+    assert.equal(warnings.length, 1);
+    // Automatic compaction is disabled in this SDK session.
+    assert.match(warnings[0], /run \/compact manually.*automatic compaction.*if enabled/i);
   } finally {
     if (previousStatus === undefined) delete process.env.PI_LIVE_COMPACT_STATUS;
     else process.env.PI_LIVE_COMPACT_STATUS = previousStatus;

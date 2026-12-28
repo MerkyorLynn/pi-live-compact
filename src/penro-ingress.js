@@ -4,6 +4,7 @@ import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { sessionPaused } from "./penro-route.js";
 import { validArchiveId } from "./penro-ids.js";
+import { jsonArraySamples, jsonPreview, jsonValuePreview, previewKeys } from "./penro-structure-view.js";
 import { rememberOriginal } from "./shadow.mjs";
 import { estimateTokens, safeSliceStart, safeSliceEnd } from "./plan.mjs";
 import { POLICY_PRIORS, computeBashIngressThreshold, measuredPreviewFloorBase, shouldOffloadMeasuredIngress } from "./penro-policy.js";
@@ -36,27 +37,41 @@ function touchesVault(args, path, cwd) {
   return false;
 }
 
-function structured(text, lines) {
-  if (!/^\s*[[{]/.test(text)) return;
-  const sample = (v) => JSON.stringify(v).slice(0, 500);
-  const keys = (v) => Object.keys(v).slice(0, 32).join(", ").slice(0, 500);
+function structured(text, lines, preset) {
+  // The measured preview cost is part of the frozen paper-v1 offload decision.
+  const paper = preset === "paper-v1";
+  // Only paper-v1 needs the exact opener beyond the preview budget.
+  let openAt;
+  if (paper) {
+    const leading = /^\s*[[{]/.exec(text);
+    if (!leading) return;
+    openAt = leading[0].length - 1;
+  } else if (!/^[\s[{]/.test(text)) return;
+  const keys = paper ? obj => Object.keys(obj).slice(0, 32).join(", ").slice(0, 500) : previewKeys;
   try {
     const obj = JSON.parse(text);
-    if (Array.isArray(obj))
-      return `JSON array (${obj.length})\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
-    return `JSON object keys: ${keys(obj)}\nSample: ${text.trimStart().slice(0, 1000)}`;
+    if (!obj || typeof obj !== "object") return;
+    if (Array.isArray(obj)) {
+      if (!obj.length) return paper ? undefined : "JSON array (0)";
+      const [first, last] = paper
+        ? [obj[0], obj.at(-1)].map(value => JSON.stringify(value).slice(0, 500))
+        : jsonArraySamples(text, obj.length);
+      return `JSON array (${obj.length})\nFirst: ${first}\nLast: ${last}`;
+    }
+    const sample = paper ? text.slice(openAt, openAt + 1000) : jsonValuePreview(text, 1000);
+    return `JSON object keys: ${keys(obj)}\nSample: ${sample}`;
   } catch {}
-  const records = lines.filter((s) => s.trim());
+  if (lines.length < 2) return;
+  const records = lines.filter(s => /\S/.test(s));
   if (records.length < 2) return;
   try {
     const first = JSON.parse(records[0]);
-    if (
-      ![...records.slice(0, 16), ...records.slice(-16)].every(
-        (s) => s.trimStart().startsWith("{") && JSON.parse(s),
-      )
-    )
-      return;
-    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${records[0].slice(0, 700)}\nLast: ${records.at(-1).slice(0, 700)}`;
+    for (const line of [...records.slice(0, 16), ...records.slice(-16)]) {
+      const record = JSON.parse(line);
+      if (!record || typeof record !== "object" || Array.isArray(record)) return;
+    }
+    const sample = line => paper ? line.slice(0, 700) : jsonPreview(line, 700);
+    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${sample(records[0])}\nLast: ${sample(records.at(-1))}`;
   } catch {}
 }
 
@@ -131,7 +146,7 @@ export function offload(event, ctx, state, controller, settings, guarded) {
   const total = estimateTokens(text);
   if (!large && total <= floor) return;
   const lines = text.split("\n");
-  const body = (!isError && structured(text, lines)) || excerpt(lines);
+  const body = (!isError && structured(text, lines, controller.settings.preset)) || excerpt(lines);
   const target = "ingress:" + callId;
   const preview = `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines, ~${total} tokens. Use live_compact_context read ${target}#L1-L120 or find with query.]`;
   const cost = estimateTokens(preview);

@@ -168,6 +168,23 @@ export default function piLiveCompact(pi) {
     return state.penro.configure(ctx, pi.getSettings?.() ?? ctx.settings);
   }
 
+  function refresh(ctx) {
+    refreshUi(ctx, state);
+    const penro = state.penro;
+    if (state.owner || sessionPaused(state) || !penro?.foldPaused() || penro.pauseNotified) return;
+    try {
+      if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function") return;
+      // latest can retain an earlier measurement when Pi reports unknown usage.
+      const usage = ctx.getContextUsage?.();
+      if (!Number.isFinite(usage?.tokens) ||
+          usage.tokens < resolvePressureTokens(usage.contextWindow, resolveStartTokens(usage.contextWindow))) return;
+      ctx.ui.notify("L3 stage fold is temporarily paused under high context pressure. Run /compact manually if needed. Automatic compaction will take over if enabled.", "warning");
+      penro.pauseNotified = true;
+    } catch (error) {
+      log({ event: "pause_notice_failed", error: error?.code || error?.name || "unknown" });
+    }
+  }
+
   function switchSession(ctx, event) {
     clearUi(ctx?.ui, state);
     state.releaseShadow?.();
@@ -243,7 +260,10 @@ export default function piLiveCompact(pi) {
   registerControls(pi, current);
   pi.on("model_select", (_, ctx) => {
     state.appendOnly = undefined;
-    if (state.penro) refreshUi(ctx, current(ctx));
+    if (state.penro) {
+      current(ctx);
+      refresh(ctx);
+    }
   });
   pi.on("session_before_compact", (event, ctx) => {
     if (event.reason !== "threshold" || !config.stageFold) return;
@@ -272,8 +292,10 @@ export default function piLiveCompact(pi) {
     }
   });
   pi.on("session_compact", (event, ctx) => {
-    if (ctx && current(ctx).owner) return;
+    if (ctx) current(ctx);
+    // Native compaction ends the local pause even while a peer owns the UI.
     state.penro?.onNativeCompacted();
+    if (state.owner) return;
     state.skipAfterCompact = true;
     state.appendOnly = undefined;
     refreshUi(ctx, state);
@@ -312,7 +334,11 @@ export default function piLiveCompact(pi) {
   if (hybrid) {
     pi.on("before_agent_start", (_event, ctx) => {
       syncSession(ctx);
-      if (!peerOwnsBoundary(ctx) && !sessionPaused(state)) controller(ctx).onUserTurn();
+      if (peerOwnsBoundary(ctx) || sessionPaused(state)) return;
+      const penro = controller(ctx);
+      const wasPaused = penro.foldPaused();
+      penro.onUserTurn();
+      if (wasPaused) refresh(ctx);
     });
     if (config.ingressOffload) pi.on("tool_result", (event, ctx) => {
       try {
@@ -325,7 +351,7 @@ export default function piLiveCompact(pi) {
           const entries = ctx.sessionManager.buildSessionProjection?.()?.entries ?? [];
           return protectedReason(ctx, itemsFromProjection(entries).map(item => item.message));
         });
-        refreshUi(ctx, state);
+        refresh(ctx);
         return result;
       } catch (error) {
         log({ event: "ingress_failed", error: error.code || error.name });
@@ -348,11 +374,11 @@ export default function piLiveCompact(pi) {
         pinCurrentSession(ctx);
         if (!state.releaseShadow || projected || guard) {
           penro.invalidate();
-          refreshUi(ctx, state);
+          refresh(ctx);
           return;
         }
         const notice = penro.notice(items);
-        refreshUi(ctx, state);
+        refresh(ctx);
         // Keep the reusable prefix intact. Joining adjacent checkpoints here
         // would rewrite the preceding message whenever a new one appears.
         // A separate request-only user message also preserves tool payloads.
@@ -480,7 +506,7 @@ export default function piLiveCompact(pi) {
     } catch (error) {
       log({ event: "error", boundary: kind, error: error?.code || error?.name || "unknown" });
     } finally {
-      refreshUi(ctx, state);
+      refresh(ctx);
     }
   }
 
@@ -490,7 +516,7 @@ export default function piLiveCompact(pi) {
       const entries = ctx.sessionManager.buildSessionProjection?.()?.entries;
       if (entries) state.penro.reconcile(itemsFromProjection(entries));
     }
-    refreshUi(ctx, state);
+    refresh(ctx);
   });
 
   pi.on("turn_end", (event, ctx) => boundary(event, ctx, "turn"));

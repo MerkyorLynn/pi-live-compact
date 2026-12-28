@@ -9,7 +9,7 @@ import { inventoryContext, PolicyController, resolveModelConservatism, resolvePr
 import { archivePlans, foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
 import { estimateTokens, textOf } from "./plan.mjs";
 
-export const PAUSED = "Stage fold paused after repeated rejections; do not retry fold—continue the task normally (automatic compaction remains active)";
+export const PAUSED = "Stage fold paused after repeated rejections. Do not retry fold. Continue the task normally.";
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
 const MIN_URGENT_RELIEF = 256;
@@ -101,6 +101,7 @@ export class PenroSessionController {
     this.exchangeTokens = 0;
     this.strikes = this.consecutive = this.cooldown = 0;
     this.paused = false;
+    this.pauseNotified = false;
   }
 
   foldPaused() {
@@ -127,6 +128,8 @@ export class PenroSessionController {
     this.resetIgnores();
     this.strikes = 0;
     this.paused = false;
+    // A cooldown spanning user turns is still the same pause.
+    if (!this.foldPaused()) this.pauseNotified = false;
     this.lastRead.clear();
     this.recalledThisTurn.clear();
     this.reviewSummary = true;
@@ -226,6 +229,7 @@ export class PenroSessionController {
     if (this.grant && rejected) this.rejectAttempt("Invalid fold arguments", calls.length === 1 && anchor);
 
     this.steps++;
+    if (!this.foldPaused()) this.pauseNotified = false;
     if (this.noticeDelivered && !this.intent) {
       const scope = this.grant;
       this.ignoreStreak++;

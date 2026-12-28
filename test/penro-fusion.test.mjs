@@ -10,6 +10,7 @@ import { checkpointMinima, checkpointMinimum, directory, directoryText } from ".
 import { foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork } from "../src/penro-fold.js";
 import { deletionBoundaryError, PolicyController } from "../src/penro-policy.js";
 import { PAUSED, PenroSessionController } from "../src/penro-session.js";
+import { jsonArraySamples, jsonPreview } from "../src/penro-structure-view.js";
 import { hasRoom } from "../src/pi-compaction.js";
 import { loadPreferences, readShadowRecord, rememberOriginal, shadowRecords } from "../src/shadow.mjs";
 
@@ -163,6 +164,172 @@ test("L1 read and error floors, structured preview, overrides and long fast path
   assert.equal(settings({ PI_LIVE_COMPACT_INGRESS_MIN_TOKENS: "13500" }).ingressMinTokens, 13500);
   assert.equal(settings({ PI_LIVE_COMPACT_INGRESS_MIN_TOKENS: "-3" }).ingressMinTokens, 0);
   assert.equal(settings({ PI_LIVE_COMPACT_FOLD_CONSERVATISM: "1.65" }).foldConservatism, 1.65);
+});
+
+test("L1 clips only between complete JSON tokens, even at a valid numeric prefix", () => {
+  const suffix = " [partial]";
+  for (const token of ["9007199254740993", "0.123456789012345678901", "-0", "1e400", "-2.50E-03",
+    "true", "false", "null", String.raw`"escaped \" braces ,[] \\ \u0061 🐈"`]) {
+    const prefix = '{"x":';
+    const source = prefix + token + ',"more":true}';
+    for (let i = 0; i < token.length; i++) {
+      assert.equal(jsonPreview(source, prefix.length + i + suffix.length), prefix + suffix, token + " @" + i);
+    }
+    assert.equal(jsonPreview(source, prefix.length + token.length + suffix.length), prefix + token + suffix);
+    assert.equal(jsonPreview(source, source.length), source);
+    assert.equal(jsonPreview(token, token.length - 1), token.length > 9 ? "[partial]" : "");
+  }
+  assert.equal(jsonPreview('{"q":"' + "x".repeat(1000000) + '"}', 1000), '{"q": [partial]');
+});
+
+test("L1 reserves the partial marker inside every sample budget but preserves exact fits", () => {
+  for (const limit of [500, 700, 1000]) {
+    const complete = '{"x":"' + "a".repeat(limit - 8) + '"}';
+    assert.equal(jsonPreview(complete, limit), complete);
+    const overflow = '{"x":"' + "a".repeat(limit - 7) + '"}';
+    assert.equal(jsonPreview(overflow, limit), '{"x": [partial]');
+    const prefix = '{"x":"' + "a".repeat(limit - 17) + '"';
+    const result = jsonPreview(prefix + ',"more":true}', limit);
+    assert.equal(result, prefix + " [partial]");
+    assert.equal(result.length, limit);
+  }
+  for (let limit = 0; limit <= 16; limit++) {
+    assert.ok(jsonPreview('{"x":"unterminated', limit).length <= limit);
+  }
+});
+
+test("L1 keeps complete keys and the partial marker within 500 characters", t => {
+  const f = setup(t);
+  const keys = (id, names) => {
+    const source = JSON.stringify(Object.fromEntries(names.map(name => [name, 1]))) + " ".repeat(50000);
+    const result = f.hooks.tool_result(event(id, source, { toolName: "read" }), f.ctx);
+    return textOf(result.content).split("\n")[0].slice("JSON object keys: ".length);
+  };
+  const full = "a".repeat(500);
+  assert.equal(keys("full", [full]), full);
+  const long = "b".repeat(497);
+  assert.equal(keys("full-list", [long, "z"]), long + ", z");
+  assert.equal(keys("overflow", [full, "next"]), "[partial]");
+  assert.equal(keys("rollback", ["a", long, "next"]), "a [partial]");
+  const fit = "a".repeat(490);
+  assert.equal(keys("fit", [fit, "next", "more"]), fit + " [partial]");
+  const names = Array.from({ length: 33 }, (_, i) => "k" + i);
+  assert.equal(keys("count", names), names.slice(0, 32).join(", ") + " [partial]");
+});
+
+test("L1 samples array edges without interpreting nested separators or escaped quotes", () => {
+  const nested = String.raw`{ "a": [1, {"s": "q\",] }\\", "s": "\\\",["}], "a": -0 }`;
+  const huge = '"' + "x".repeat(250000) + '"';
+  for (const value of [nested, "[" + nested + ", true]", '"a,b"', "1e400", "null", "false"]) {
+    const source = " \n[ " + value + ", " + huge + ",\t" + value + " \n] ";
+    assert.deepEqual(jsonArraySamples(source, JSON.parse(source).length), [value, value]);
+    assert.deepEqual(jsonArraySamples("[" + value + "]", 1), [value, value]);
+  }
+  assert.deepEqual(jsonArraySamples("[1, [2," + huge + "]]", 2), ["1", "[2, [partial]"]);
+  assert.deepEqual(jsonArraySamples("[" + nested + ', "a,b", [1e400,' + huge + "]]", 3),
+    [nested, "[1e400, [partial]"]);
+  assert.deepEqual(jsonArraySamples("[" + huge + "," + huge + "]", 2), ["[partial]", "[partial]"]);
+});
+
+test("L1 bounds whitespace scans at both array edges and after the last comma", () => {
+  const gap = " ".repeat(4194304);
+  const partial = "[partial]";
+  assert.deepEqual(jsonArraySamples(gap + "[1,2]", 2), [partial, "2"]);
+  assert.deepEqual(jsonArraySamples("[" + gap + "1,2]", 2), [partial, "2"]);
+  assert.deepEqual(jsonArraySamples("[" + gap + "1]", 1), [partial, partial]);
+  assert.deepEqual(jsonArraySamples("[1," + gap + "2]", 2), ["1", partial]);
+  const long = '"' + "a".repeat(3000) + '"';
+  assert.deepEqual(jsonArraySamples("[1," + long + ",2" + gap + "]", 3), ["1", partial]);
+  assert.deepEqual(jsonArraySamples("[1," + long + ",2]" + gap, 3), ["1", partial]);
+  // A validated count can still establish the last boundary from the front.
+  assert.deepEqual(jsonArraySamples("[1, 2" + gap + "]", 2), ["1", "2"]);
+});
+
+test("L1 handles huge JSON prefixes without rescanning for the opener", async t => {
+  const f = setup(t);
+  const gap = " ".repeat(4194304);
+  const object = '{"n":-0, "s":"' + "x".repeat(1000) + '"}';
+  for (const preset of ["paper-v1", "latest", "experimental"]) {
+    await f.command("preset " + preset);
+    const paper = preset === "paper-v1";
+    const body = (id, json) => {
+      const source = gap + json;
+      // A full indexOf scan would still produce the correct sample.
+      const scan = t.mock.method(String.prototype, "indexOf");
+      const result = f.hooks.tool_result(event(preset + id, source, { toolName: "read" }), f.ctx);
+      scan.mock.restore();
+      assert.ok(!scan.mock.calls.some(call => call.this === source && call.arguments[0] === json[0]));
+      return textOf(result.content).split("\n[shadow:")[0];
+    };
+    assert.equal(body("object", object), "JSON object keys: n, s\nSample: " + (paper ? object.slice(0, 1000) : "[partial]"));
+    assert.equal(body("array", "[-0,1e+2]"), paper
+      ? "JSON array (2)\nFirst: 0\nLast: 100"
+      : "JSON array (2)\nFirst: [partial]\nLast: 1e+2");
+  }
+});
+
+test("L1 preserves verbatim JSON and NDJSON samples and the complete ingress source", t => {
+  const f = setup(t);
+  const first = '{"n":9007199254740993, "n":0.123456789012345678901, "a":[-0,1e400]}';
+  const last = '{"v": [1e400, -0], "v":9007199254740993}';
+  const pad = " ".repeat(50000);
+  const middle = '{"data":"' + "x".repeat(50000) + '"}';
+  function check(id, source, body) {
+    const preview = f.hooks.tool_result(event(id, source, { toolName: "read" }), f.ctx);
+    assert.equal(textOf(preview.content).split("\n[shadow:")[0], body);
+    const record = [...shadowRecords("test", f.shadow)].map(ref => readShadowRecord(ref, "test"))
+      .find(r => r.targetId === "ingress:" + id);
+    assert.equal(record.text, source);
+  }
+  check("array", "[" + [first, middle, last].join(",") + "]", `JSON array (3)\nFirst: ${first}\nLast: ${last}`);
+  check("empty", "[" + pad + "]", "JSON array (0)");
+  check("one", "[" + pad + first + "]", "JSON array (1)\nFirst: [partial]\nLast: [partial]");
+  check("object", first + pad, `JSON object keys: n, a\nSample: ${first}`);
+  check("key-clip", '{"a":-0,"' + "b".repeat(50000) + '":1}', 'JSON object keys: a [partial]\nSample: {"a":-0, [partial]');
+  check("records", [first, "", middle, last].join("\r\n"),
+    `NDJSON (3 records) keys: n, a\nFirst: ${first}\nLast: ${last}`);
+
+  const prefix = limit => '{"x":"' + "a".repeat(limit - 22) + '","n":';
+  const clipped = limit => prefix(limit) + "9007199254740993}";
+  const sample = limit => prefix(limit) + " [partial]";
+  check("array-clip", "[" + [clipped(500), middle, clipped(500)].join(",") + "]",
+    `JSON array (3)\nFirst: ${sample(500)}\nLast: ${sample(500)}`);
+  check("object-clip", clipped(1000) + pad, `JSON object keys: x, n\nSample: ${sample(1000)}`);
+  check("records-clip", [clipped(700), middle, clipped(700)].join("\n"),
+    `NDJSON (3 records) keys: x, n\nFirst: ${sample(700)}\nLast: ${sample(700)}`);
+});
+
+test("L1 paper-v1 retains the frozen Bash offload decision for 1,250 Chinese characters", async t => {
+  const f = setup(t, { PRESET: "paper-v1" });
+  f.ctx.getContextUsage = () => ({ tokens: 50000, contextWindow: 200000 });
+  const source = JSON.stringify(["中".repeat(1250)]);
+  assert.equal(f.hooks.tool_result(event("baseline", source), f.ctx), undefined);
+  assert.equal([...shadowRecords("test", f.shadow)].length, 0);
+  await f.command("preset latest");
+  const preview = f.hooks.tool_result(event("latest", source), f.ctx);
+  assert.match(textOf(preview.content), /First: \[partial\]\nLast: \[partial\]/);
+});
+
+test("L1 switches between frozen paper-v1 formatting and verbatim JSON and NDJSON", async t => {
+  const f = setup(t);
+  const first = '{"n":1, "n":-0, "big":9007199254740993}';
+  const last = '{"x":"' + "z".repeat(50000) + '"}';
+  for (const preset of ["paper-v1", "latest", "experimental"]) {
+    await f.command("preset " + preset);
+    const frozen = preset === "paper-v1";
+    const body = (id, value) => {
+      const preview = f.hooks.tool_result(event(preset + id, value, { toolName: "read" }), f.ctx);
+      return textOf(preview.content).split("\n[shadow:")[0];
+    };
+    assert.equal(body("array", "[" + first + "," + last + "]"),
+      "JSON array (2)\nFirst: " + (frozen ? '{"n":0,"big":9007199254740992}' : first) +
+      "\nLast: " + (frozen ? last.slice(0, 500) : '{"x": [partial]'));
+    assert.equal(body("object", "  " + last),
+      "JSON object keys: x\nSample: " + (frozen ? last.slice(0, 1000) : '{"x": [partial]'));
+    assert.equal(body("records", first + "\n" + last),
+      "NDJSON (2 records) keys: n, big\nFirst: " + first +
+      "\nLast: " + (frozen ? last.slice(0, 700) : '{"x": [partial]'));
+  }
 });
 
 test("L1 configured floor and fast path, storage failure leaves original intact", t => {
@@ -927,16 +1094,54 @@ test("shorthand enforces current grants, intermediate fingerprints, completeness
   assert.throws(() => planFold(groups, grant, changes), /r000002.*stale.*Split around/);
 });
 
-test("a shorthand spanning a user turn fails before any archive is written", async t => {
-  const f = setup(t);
+test("a shorthand spanning a user turn writes nothing and suggests a legal retry", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
   f.user("old");
   f.round("000001");
   f.user("next");
   f.round("000002");
+  f.round("000003");
   f.user("current");
-  assert.match(f.notice(), /r000001[\s\S]*r000002/);
-  await assert.rejects(submit(f, [{ start_id: "r000001..r000002", text: null }]), /rnext.*user turn.*Split around/);
+  const notice = f.notice();
+  assert.match(notice, /r000001[\s\S]*r000002\.\.r000003/);
+  const tokens = notice.match(/r000002\.\.r000003 \((\d+) tokens/)[1];
+  let hint;
+  await assert.rejects(submit(f, [{ start_id: "r000001..r000002", text: null }]), error => {
+    assert.match(error.message, /^Protected range r000001\.\.r000002 blocked by rnext \(user turn\).*Split around/);
+    hint = error.message.match(/Largest legal block: (\S+) \(~(\d+) tokens\)\.$/);
+    assert.deepEqual(hint.slice(1), ["r000002..r000003", tokens]);
+    return true;
+  });
   assert.deepEqual([...shadowRecords("test", f.shadow)], []);
+  f.result("tool", text("rejected"), toolName);
+  f.boundary("tool");
+  assert.match(f.notice(), /r000002\.\.r000003/);
+  const { drafts } = await submit(f, [{ start_id: hint[1], text: "Completed." }], "retry");
+  assert.deepEqual(drafts.map(d => d.targetId), ["000002", "res000002", "000003", "res000003"]);
+});
+
+test("largest legal block excludes changed, missing and unsafe groups across the entire block", () => {
+  const work = () => ({ role: "assistant", content: text("x".repeat(4000)) });
+  const { groups, grant } = rangeFixture([work(), { role: "user", content: "Next" }, work(), work(), work()]);
+  assert.deepEqual(grant.ranges.map(r => [r.startId, r.endId, r.tokens]),
+    [["r000001", "r000001", 1000], ["r000003", "r000005", 3000]]);
+  const invalid = () => planFold(groups, grant, [{ start_id: "r000001..r000005", text: "Done." }]);
+  const single = /Largest legal block: r000001 \(~1000 tokens\)\.$/;
+  assert.throws(invalid, /Largest legal block: r000003\.\.r000005 \(~3000 tokens\)\.$/);
+  groups[3].archivable = false;
+  assert.throws(invalid, single);
+  groups[3].archivable = true;
+  groups[3].messages[0].content = text("stale");
+  assert.throws(invalid, single);
+  groups.splice(3, 1);
+  assert.throws(invalid, single);
+  assert.deepEqual(planFold(groups, grant, [{ start_id: "r000001", text: "Done." }])[0].ids, ["000001"]);
+  groups[0].complete = false;
+  assert.throws(invalid, error => {
+    assert.match(error.message, /incomplete group/);
+    assert.doesNotMatch(error.message, /Largest legal block/);
+    return true;
+  });
 });
 
 test("shorthand cannot combine work and a summary even when both are listed", () => {
@@ -1061,6 +1266,177 @@ function observeUi(f) {
   f.hooks.session_start({}, f.ctx);
   return { status, widgets };
 }
+
+async function rejectFold(f, id) {
+  assert.match(f.notice(), /ritem0/);
+  f.assistant(id, [call(id, toolName)]);
+  await assert.rejects(f.execute(fold("runknown"), id), /Unknown start_id/);
+  f.result(id, text("rejected"), toolName);
+  f.boundary(id);
+}
+
+test("L3-paused stays visible across cooldown and warns once at the configured pressure", async t => {
+  const f = setup(t, { LOCAL_CUT: "0", PRESSURE: "99.5%" });
+  const { status, widgets } = observeUi(f);
+  await f.command("panel on");
+  const warnings = [];
+  f.ctx.ui.notify = (message, level) => { if (level === "warning") warnings.push(message); };
+  f.user("old");
+  f.round("item0");
+  f.user("current");
+  await rejectFold(f, "bad");
+  assert.doesNotMatch(status.at(-1), /L3-paused/);
+  await rejectFold(f, "retry");
+  assert.match(status.at(-1), /L3-paused/);
+  assert.match(widgets.at(-1)[0], /L3-paused/);
+  assert.match(await f.command("status"), /L3-paused/);
+  assert.match(await f.command("freeze"), /frozen/);
+  assert.match(status.at(-1), /frozen L3-paused/);
+  await f.command("disable");
+  assert.match(widgets.at(-1)[0], /disabled L3-paused/);
+  await f.command("enable");
+  await f.command("unfreeze");
+  f.hooks.before_agent_start({}, f.ctx);
+  const usage = { tokens: 198999, contextWindow: 200000 };
+  f.ctx.getContextUsage = () => usage;
+  assert.equal(f.notice(), undefined);
+  assert.match(status.at(-1), /L3-paused/);
+  assert.match(widgets.at(-1)[0], /L3-paused/);
+  assert.deepEqual(warnings, []);
+  usage.tokens++;
+  assert.equal(f.notice(), undefined);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /L3 stage fold.*paused.*high context pressure.*\/compact.*automatic compaction.*if enabled/i);
+  f.hooks.before_agent_start({}, f.ctx);
+  for (let i = 0; i < 7; i++) {
+    usage.tokens = i === 1 ? 198999 : 199000;
+    assert.equal(f.notice(), undefined);
+    assert.equal(f.notice(), undefined);
+    f.round("step" + i, text("ok"));
+    f.boundary("step" + i);
+  }
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(status.at(-1), /L3-paused/);
+  assert.doesNotMatch(widgets.at(-1)[0], /L3-paused/);
+  await rejectFold(f, "again");
+  assert.equal(warnings.length, 2);
+});
+
+for (const preset of ["latest", "paper-v1", "experimental"]) {
+  test(`L3-paused warns at turn end and rearms after compaction and session reset (${preset})`, async t => {
+    const f = setup(t, { LOCAL_CUT: "0", PRESET: preset });
+    const { status } = observeUi(f);
+    const warnings = [];
+    f.ctx.ui.notify = message => warnings.push(message);
+    f.user("old");
+    f.round("item0");
+    f.user("current");
+    for (let i = 0; i < 3; i++) {
+      if (i === 1) f.hooks.session_compact({}, f.ctx);
+      if (i === 2) f.hooks.session_start({}, f.ctx);
+      assert.ok(status.at(-1).includes(preset));
+      assert.doesNotMatch(status.at(-1), /L3-paused/);
+      await rejectFold(f, "first" + i);
+      assert.equal(warnings.length, i);
+      await rejectFold(f, "second" + i);
+      assert.match(status.at(-1), /L3-paused/);
+      assert.equal(warnings.length, i + 1);
+      f.hooks.agent_settled({}, f.ctx);
+      assert.equal(f.notice(), undefined);
+      assert.equal(warnings.length, i + 1);
+    }
+  });
+}
+
+for (const unavailable of ["hasUI=false", "throwing notifier"]) {
+  test(`L3-paused retries after ${unavailable} and warns a healthy UI only once`, async t => {
+    const f = setup(t, { LOCAL_CUT: "0" });
+    const { status } = observeUi(f);
+    f.ctx.hasUI = unavailable !== "hasUI=false";
+    let attempts = 0;
+    f.ctx.ui.notify = () => {
+      attempts++;
+      if (f.ctx.hasUI) throw Error("UI disconnected");
+    };
+    f.user("old");
+    f.round("item0");
+    f.user("current");
+    await rejectFold(f, "first");
+    await rejectFold(f, "second");
+    assert.match(status.at(-1), /L3-paused/);
+    assert.equal(attempts, f.ctx.hasUI ? 1 : 0);
+
+    const warnings = [];
+    f.ctx.hasUI = true;
+    f.ctx.ui.notify = (message, level) => warnings.push({ message, level });
+    f.hooks.agent_settled({}, f.ctx);
+    f.notice();
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].level, "warning");
+    assert.match(warnings[0].message, /\/compact/);
+  });
+}
+
+test("native compaction in standby clears the pause and rearms warnings without updating the peer UI", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  const { status, widgets } = observeUi(f);
+  await f.command("panel on");
+  const warnings = [];
+  f.ctx.ui.notify = (message, level) => { if (level === "warning") warnings.push(message); };
+  f.user("old");
+  f.round("item0");
+  f.user("current");
+  await rejectFold(f, "first");
+  await rejectFold(f, "second");
+  assert.match(status.at(-1), /L3-paused/);
+  assert.equal(warnings.length, 1);
+
+  f.peers.tools.push({ name: "penro_context" });
+  assert.equal(f.notice(), undefined);
+  assert.equal(status.at(-1), undefined);
+  assert.equal(widgets.at(-1), undefined);
+  const before = [status.length, widgets.length, warnings.length];
+  f.hooks.session_compact({}, f.ctx);
+  assert.equal(f.notice(), undefined);
+  assert.deepEqual([status.length, widgets.length, warnings.length], before);
+  assert.match(await f.command("status"), /standby/);
+
+  f.peers.tools.length = 0;
+  assert.doesNotMatch(await f.command("status"), /standby|L3-paused/);
+  assert.doesNotMatch(widgets.at(-1)[0], /L3-paused/);
+  await rejectFold(f, "fresh");
+  assert.doesNotMatch(status.at(-1), /L3-paused/);
+  assert.equal(warnings.length, 1);
+  await rejectFold(f, "retry");
+  assert.match(status.at(-1), /L3-paused/);
+  assert.equal(warnings.length, 2);
+});
+
+test("L3-paused keeps append-only visible, ignores stale pressure and clears on a fresh turn", async t => {
+  const f = setup(t, { LOCAL_CUT: "0" });
+  const { status } = observeUi(f);
+  f.user("old");
+  f.round("item0");
+  f.user("current");
+  await rejectFold(f, "first");
+  await rejectFold(f, "second");
+  const warnings = [];
+  f.ctx.ui.notify = message => warnings.push(message);
+  f.assistant("protected", [{ type: "thinking", thinkingSignature: "signed" }]);
+  f.ctx.getContextUsage = () => undefined;
+  f.notice();
+  assert.match(status.at(-1), /append-only L3-paused/);
+  assert.deepEqual(warnings, []);
+  f.ctx.getContextUsage = () => ({ tokens: 170000, contextWindow: 200000 });
+  for (let i = 0; i < 7; i++) {
+    f.round("step" + i, text("ok"));
+    f.boundary("step" + i);
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(status.at(-1), /append-only L3-paused/);
+  f.hooks.before_agent_start({}, f.ctx);
+  assert.doesNotMatch(status.at(-1), /L3-paused/);
+});
 
 test("statusbar off clears once, leaves the panel and compaction active, and on redraws immediately", async t => {
   const f = setup(t);
@@ -3104,7 +3480,9 @@ test("P1-6 reject crossing adjacent archive blocks and diagnose an individually 
     assert.throws(() => planFold(groups, grant, changes), /unauthorized/);
     assert.throws(() => planFold(groups, combined, changes), /work skips r000003/);
   }
-  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..r000002", text: null }]), /Split.*archive/);
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..r000002", text: null }]),
+    /Range r000001\.\.r000002 crosses listed blocks.*Split.*archive.*Largest legal block: r000001 \(~1000 tokens\)\./);
+  assert.deepEqual(planFold(groups, grant, [{ start_id: "r000001", text: "Done." }])[0].ids, ["000001"]);
   assert.throws(() => planFold(groups, grant, [{ start_id: "r000002..r000004", text: null }]), /unauthorized/);
 });
 
