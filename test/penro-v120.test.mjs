@@ -27,6 +27,8 @@ test("preset priority, aliases, model transitions, immutable paper settings and 
       assert.equal(c.policy.settings.activeWorkHysteresis, 3.5);
     }
     c.configure({ model: { ...model, id: "Pro" } });
+    assert.equal(c.policy.settings.lambda, 2);
+    c.configure({ model: { ...model, id: "deepseek-v4-pro" } });
     assert.equal(c.policy.settings.lambda, 1);
   }
   c.recordOffload("ingress:prior", 12);
@@ -50,6 +52,22 @@ test("Pi reserve follows provider/model then global then 16384, including explic
   assert.equal(reserveTokens({ ...model, provider: "other" }, { compaction }), 23000);
   assert.equal(reserveTokens(model, { compaction: { reserveTokens: 0 } }), 0);
   assert.equal(reserveTokens(model, { compaction: { reserveTokens: -1 } }), 16384);
+});
+
+test("v1.2.1 latest keeps archive misses, done compactions and tau cumulative", () => {
+  const c = controller("latest");
+  const { est } = c.policy;
+  c.reread("fold:one");
+  est.doneCompactions = 3;
+  const tau = est.getTau();
+  for (let turn = 0; turn < 10; turn++) {
+    c.policy.decide([], 10000);
+    c.onUserTurn();
+  }
+  assert.equal(est.archiveMisses, 1);
+  assert.equal(est.doneCompactions, 3);
+  assert.equal(est.getDoneMissRate(), 1 / 3);
+  assert.equal(est.getTau(), tau);
 });
 
 test("experimental misses decay, quiet turns restore tau and compaction intervals set carry", () => {

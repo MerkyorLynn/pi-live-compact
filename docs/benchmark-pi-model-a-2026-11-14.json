@@ -1,5 +1,5 @@
 {
-  "title": "Pi Live Compact STEP5 Preview long-task benchmark",
+  "title": "Pi Live Compact model-a Preview long-task benchmark",
   "date": "2026-11-14",
   "status": "complete",
   "scope": "Pi only; do not mix with DSH Live Compact scores.",
@@ -11,7 +11,7 @@
   },
   "model": {
     "provider": "step-plan",
-    "model": "step-5-preview",
+    "model": "model-a",
     "api": "openai-completions",
     "endpoint": "https://api.stepfun.com/step_plan/v1",
     "thinking": "high"

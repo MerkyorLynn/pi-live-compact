@@ -26,7 +26,7 @@ export function resolveDefaultLambda(model) {
 export function policySettings(options, defaultLambda = resolveDefaultLambda(options.model)) {
   const preset = resolvePreset(options.preset);
   if (preset === "paper-v1")
-    return { preset, lambda: 1, activeWorkHysteresis: DEFAULT_ACTIVE_WORK_HYSTERESIS, rentCost: undefined };
+    return { preset, lambda: 1, activeWorkHysteresis: DEFAULT_ACTIVE_WORK_HYSTERESIS, rentCost: options.rentCost };
   const { lambda, conservatism, rentCost, activeWorkHysteresis = DEFAULT_ACTIVE_WORK_HYSTERESIS } = options;
   if (!Number.isFinite(activeWorkHysteresis) || activeWorkHysteresis <= 0)
     throw Error("Invalid activeWorkHysteresis: expected a positive finite number");

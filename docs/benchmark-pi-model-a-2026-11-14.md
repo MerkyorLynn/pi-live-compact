@@ -1,8 +1,8 @@
-# Pi Live Compact STEP5 Preview 长任务测评（2026-11-14）
+# Pi Live Compact model-a Preview 长任务测评（2026-11-14）
 
 这是 **Pi Live Compact** 的独立报告，不是 DSH Live Compact 报告。固定 20 个 WebUniverse 长任务、同一 fixture 和 verifier；本报告不发布测评图。
 
-模型：`step-5-preview`；provider：`step-plan`；API：OpenAI Chat Completions；thinking：`high`。stock 是 Pi 原版无扩展；插件版是 `exp/start-20k` 实验 worktree，基线 `1b0a669`，未发布。
+模型：`model-a`；provider：`step-plan`；API：OpenAI Chat Completions；thinking：`high`。stock 是 Pi 原版无扩展；插件版是 `exp/start-20k` 实验 worktree，基线 `1b0a669`，未发布。
 
 ## Pi 结果
 

@@ -1,5 +1,6 @@
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { brakingBounds } from "./penro-estimators.js";
 import { RECALL_MAX_BYTES } from "./shadow.mjs";
 
 export const CHUNK_MIN = 1000;
@@ -20,7 +21,14 @@ const FAILED_MIN = 4000;
 const FAILED_CARD_MAX = 6000;
 const MIN_SAVED_TOKENS = 200;
 
-export function resolveStartTokens(contextWindow, env = process.env) {
+export function hybridL2Start(usableWindow, brakingMargin) {
+  return Math.min(Math.max(1024, usableWindow - brakingMargin),
+    Math.max(Math.min(48000, Math.floor(0.55 * usableWindow)), Math.floor(0.30 * usableWindow)));
+}
+
+export function resolveStartTokens(contextWindow, env = process.env, {
+  brakingMargin = 0, l3Active = !/^(0|false|off)$/i.test(env.PI_LIVE_COMPACT_STAGE_FOLD?.trim()),
+} = {}) {
   const setting = env.PI_LIVE_COMPACT_START;
   const configured = Number(setting);
   if (Number.isFinite(configured) && configured >= CHUNK_MIN) return configured;
@@ -28,7 +36,8 @@ export function resolveStartTokens(contextWindow, env = process.env) {
     const percent = /^\s*(\d+(?:\.\d+)?|\.\d+)%\s*$/.exec(setting ?? "");
     const ratio = percent ? Number(percent[1]) / 100 : 0;
     if (ratio > 0 && ratio <= 1) return Math.max(CHUNK_MIN, Math.floor(contextWindow * ratio));
-    return Math.min(URGENT_TOKENS, Math.max(CHUNK_MIN, Math.floor(contextWindow * 0.25)));
+    return l3Active ? hybridL2Start(contextWindow, brakingMargin)
+      : Math.min(contextWindow - brakingMargin, Math.max(48000, Math.floor(0.15 * contextWindow)));
   }
   return URGENT_TOKENS;
 }
@@ -53,15 +62,19 @@ export function resolveMaxRewriteRatio(env = process.env) {
   return raw && Number.isFinite(ratio) && ratio >= 0 ? ratio : 8;
 }
 
-export function resolveGuardUserSpans(env = process.env, { totalTokens, contextWindow, startTokens } = {}) {
+export function resolveGuardUserSpans(env = process.env, {
+  totalTokens, contextWindow, usableWindow = contextWindow,
+} = {}) {
   const raw = String(env.PI_LIVE_COMPACT_GUARD_USER_SPANS ?? "").trim();
   if (raw) {
     const configured = Number(raw);
     if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
   }
-  if (Number.isFinite(contextWindow) && contextWindow > 0 && Number.isFinite(totalTokens)) {
-    const start = startTokens ?? resolveStartTokens(contextWindow, env);
-    return totalTokens < resolvePressureTokens(contextWindow, start, env) ? 1 : 0;
+  if (Number.isFinite(usableWindow) && usableWindow > 0 && Number.isFinite(totalTokens)) {
+    // A burst can age out of the rolling estimator while occupancy is rising.
+    // Release the last guard at the fixed inner edge of the braking band.
+    if (totalTokens >= usableWindow - brakingBounds(usableWindow).floor) return 0;
+    return totalTokens < 0.75 * usableWindow ? 2 : 1;
   }
   return 0;
 }
@@ -331,7 +344,8 @@ function retainedRounds(rounds, keepRounds, keepTokens) {
 
 export function selectCuts(entries, options = {}) {
   const totalTokens = options.totalTokens ?? 0;
-  const bigGate = options.bigGate ?? BIG_GATE;
+  const usableWindow = options.usableWindow ?? options.contextWindow;
+  const bigGate = options.bigGate ?? usableWindow ?? BIG_GATE;
   if (totalTokens >= bigGate) return [];
   if (!shouldDrain(totalTokens, options.drain, options.startTokens ?? URGENT_TOKENS)) return [];
   if (options.compacted === true && lastUserIndex(entries) < 0) return [];
@@ -343,16 +357,20 @@ export function selectCuts(entries, options = {}) {
   const rounds = roundsFromProjection(entries);
   const finished = rounds.filter((round) => round.results.length > 0);
   const guardUserSpans = options.guardUserSpans ?? resolveGuardUserSpans(process.env, {
-    totalTokens, contextWindow: options.contextWindow, startTokens: options.startTokens,
+    totalTokens, usableWindow,
   });
   const userIndices = entries.flatMap((entry, index) => isGenuineUserMessage(entry.message) ? [index] : []);
-  const guardAt = guardUserSpans > 0 && userIndices.length >= guardUserSpans
-    ? userIndices[userIndices.length - guardUserSpans]
+  const guardAt = guardUserSpans > 0 && userIndices.length
+    ? userIndices[Math.max(0, userIndices.length - guardUserSpans)]
     : -1;
   const closed = guardAt < 0 ? finished : finished.filter((round) => round.end < guardAt);
   const explicitKeep = Boolean(options.settings || String(process.env.PI_LIVE_COMPACT_KEEP_ROUNDS ?? "").trim() || settings.keepTokens > 0);
-  const retain = guardAt >= 0 && !explicitKeep ? 0 : retainedRounds(closed, settings.keepRounds, settings.keepTokens);
-  const candidates = closed.slice(0, closed.length - retain);
+  const retainTotal = retainedRounds(finished, settings.keepRounds, settings.keepTokens);
+  const guardedRounds = finished.length - closed.length;
+  const retain = explicitKeep
+    ? retainedRounds(closed, settings.keepRounds, settings.keepTokens)
+    : Math.max(0, retainTotal - guardedRounds);
+  const candidates = closed.slice(0, Math.max(0, closed.length - retain));
   const cuts = [];
   for (const round of candidates) {
     if (round.end <= floor) continue;

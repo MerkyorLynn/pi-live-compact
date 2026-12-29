@@ -2,16 +2,20 @@
 // Apache-2.0 portions by Xiangjin Xie. See NOTICE and LICENSE-PENRO.
 import { basename } from "node:path";
 import { failedCalls, readTargets } from "./penro-read-targets.js";
-import { compactionRoom, reserveTokens } from "./pi-compaction.js";
+import { compactionRoom, piCompactionSettings, reserveTokens, resolvePiReserveTokens } from "./pi-compaction.js";
+import { resolveBillingRegime } from "./penro-rates.js";
+import { resolveUsableWindow } from "./penro-route.js";
 import { resolvePreset } from "./penro-presets.js";
 import { sha256, verifyFold } from "./shadow.mjs";
-import { inventoryContext, PolicyController, resolveModelConservatism, resolvePriceRates, resolvePricingCliff } from "./penro-policy.js";
-import { archivePlans, foldDrafts, foldMessageTokens, groupFingerprint, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
+import { inventoryContext, POLICY_PRIORS, PolicyController, resolveModelConservatism, resolvePriceRates, resolvePricingCliff } from "./penro-policy.js";
+import { archivePlans, economicRelief, foldDrafts, foldMessageTokens, groupFingerprint, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
 import { estimateTokens, lastUserIndex, resolvePressureTokens, resolveStartTokens, textOf } from "./plan.mjs";
 
 export const PAUSED = "Stage fold paused after repeated rejections. Do not retry fold. Continue the task normally.";
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
+const LOCAL_GAP = 4;
+const zeroRent = () => 0;
 const MIN_URGENT_RELIEF = 256;
 const STALL_STEPS = 32;
 const BACKOFF_STEPS = 32;
@@ -27,21 +31,24 @@ function attemptedRange({ budget, spans }, ids) {
   return { first: ids[0], count: ids.length, key: rangeKey(budget, ids.map(id => spans.get(id))) };
 }
 
-// The next projection may already have a new tail. Match both original
-// sources and require a single, complete maintenance pair with the same call.
-function projectedExchangeTokens(items, { exchangeIds, callId }) {
+// A partial or rewritten exchange still occupies space. Only a complete
+// pair from the original call can earn credit or defer native compaction.
+function projectedExchange(items, { exchangeIds, callId }) {
   const pair = items.filter(item => exchangeIds.includes(item.sourceId));
-  if (pair.length !== 2 || pair.some((item, i) => item.sourceId !== exchangeIds[i])) return;
-  const [group] = groupsOf(pair);
-  if (!group.complete || !group.maintenance || group.ids.length !== 2 ||
-      group.messages[1].toolCallId !== callId || group.messages[1].isError) return;
-  return group.tokens;
+  if (pair.length === 2 && pair.every((item, i) => item.sourceId === exchangeIds[i])) {
+    const [group] = groupsOf(pair);
+    if (group.complete && group.maintenance && group.ids.length === 2 &&
+        group.messages[1].toolCallId === callId && !group.messages[1].isError) {
+      return { tokens: group.tokens, valid: true };
+    }
+  }
+  return { tokens: pair.reduce((sum, item) => sum + foldMessageTokens(item.message), 0), valid: false };
 }
 
 // Capture only immutable identifiers and restrictions. The live grant is
 // revoked at turn_end, before any pending projection edits are applied.
-function followUpScope({ user, revisionOnly, bypass, spans, blocks }) {
-  return { user, revisionOnly, bypass, spans: new Map(spans), blocks: new Map(blocks) };
+function followUpScope({ user, revisionOnly, bypass, maxChanges, minimumSaving, spans, blocks }) {
+  return { user, revisionOnly, bypass, maxChanges, minimumSaving, spans: new Map(spans), blocks: new Map(blocks) };
 }
 
 export class PenroSessionController {
@@ -51,9 +58,20 @@ export class PenroSessionController {
   resolved = new Map();
   recalledThisTurn = new Set();
   receipts = new Map();
-  stats = { peak: 0, saved: 0, input: 0, cached: 0, cuts: 0, folds: 0, native: 0, offloads: 0, miss: 0, reread: 0 };
+  stats = { peak: 0, saved: 0, input: 0, cached: 0, cuts: 0, folds: 0, foldCalls: 0, native: 0, offloads: 0, miss: 0, reread: 0 };
   lastRead = new Map();
-  latest = 0;
+  usage;
+
+  get latest() {
+    return this.usage ? Math.max(0, this.usage.tokens - this.usage.pendingSavings) : 0;
+  }
+
+  observeHostUsage(tokens, sampleId = this.usage?.sampleId) {
+    // Pi can re-estimate the edited projection before we confirm our drafts.
+    // A new sample includes earlier edits, even if their counters are still pending.
+    this.usage = { tokens, sampleId, pendingSavings: 0 };
+    if (this.proposed) this.proposed.usageReflected = true;
+  }
 
   constructor(settings, log) {
     this.settings = { ...settings, preset: resolvePreset(settings.preset) };
@@ -77,33 +95,76 @@ export class PenroSessionController {
   }
 
   configure(ctx, piSettings = ctx.settings) {
-    const { id, provider, api, cost, contextWindow } = ctx.model ?? {};
+    const { id, provider, api, cost, contextWindow, baseUrl, baseURL } = ctx.model ?? {};
     const usage = ctx.getContextUsage?.();
-    const window = usage?.contextWindow || contextWindow || 200000;
+    // A virtual selection may route to a smaller physical model. After a
+    // switch the selected model may instead be smaller than the last reading.
+    const limits = [usage?.contextWindow, contextWindow].filter(n => Number.isSafeInteger(n) && n > 0);
+    const window = limits.length ? Math.min(...limits) : 200000;
+    const { billingMode, priceRates, agentDir } = this.settings;
+    const pi = typeof piSettings?.getSettings === "function" ? piSettings : { getSettings: () => piSettings };
+    const effective = piCompactionSettings(pi, ctx, agentDir);
     this.window = window;
-    this.room = compactionRoom(ctx.model, piSettings, usage);
-    const reserve = reserveTokens(ctx.model, piSettings);
-    this.reserve = reserve;
-    const route = JSON.stringify([provider, api, id, window, reserve]);
+    this.room = compactionRoom(ctx.model, effective, usage);
+    this.hostReserve = reserveTokens(ctx.model, effective);
+    const policyReserve = resolvePiReserveTokens(window, { ...this.settings, piSettings: effective }, pi, ctx);
+    // Pi compacts above window - hostReserve. Respect any positive native
+    // budget even if Penro clamps the reserve. With no such budget Pi is
+    // already eligible at one token, so only the bounded policy window remains.
+    this.reserve = effective.compaction?.enabled !== false && this.hostReserve < window
+      ? Math.max(this.hostReserve, policyReserve) : policyReserve;
+    this.usableWindow = resolveUsableWindow(window, this.reserve, this.settings.usableWindow);
+    this.regime = resolveBillingRegime({
+      provider, model: id, baseUrl: baseUrl ?? baseURL, cost, explicitRates: priceRates, billingMode,
+    });
+    this.unmetered = this.regime === "local" || this.regime === "flat";
+    const route = JSON.stringify([provider, api, id, window, this.reserve, this.usableWindow, this.regime,
+      sha256(baseUrl ?? baseURL ?? "")]);
     if (route !== this.route) {
       this.invalidate();
       this.resetProgress();
+      this.policy?.resetEconomics();
+      this.observedRequests = this.observedCacheReads = this.consecutiveUncachedRequests = 0;
+      this.usage = undefined;
     }
     this.route = route;
-    if (Number.isSafeInteger(usage?.tokens) && usage.tokens >= 0) this.latest = usage.tokens;
+    if (Number.isSafeInteger(usage?.tokens) && usage.tokens >= 0) {
+      // A context_edit advances Pi's leaf and invalidates the last bill, even
+      // when the new projection totals exactly the same number of tokens.
+      // Without a leaf, a new wrapper can still carry the same stale bill.
+      // recordUsage handles completed responses with identical counters.
+      const sampleId = ctx.sessionManager?.getLeafId?.() ??
+        JSON.stringify([usage.tokens, usage.input, usage.cacheRead, usage.output]);
+      if (sampleId !== this.usage?.sampleId || usage.tokens !== this.usage?.tokens) {
+        this.observeHostUsage(usage.tokens, sampleId);
+      }
+    }
     this.stats.peak = Math.max(this.stats.peak, this.latest);
-    this.rates = resolvePriceRates(id, undefined, cost);
-    const { preset, foldConservatism, activeWorkHysteresis } = this.settings;
-    this.tier = { preset, ...resolveModelConservatism(id, foldConservatism, preset, activeWorkHysteresis) };
+    this.rates = resolvePriceRates(id, priceRates, cost, this.regime);
     const ratio = cost?.cacheWrite / cost?.input;
     this.cacheWriteMultiplier = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+    this.modelId = id;
+    this.updatePolicy();
+    return this;
+  }
+
+  updatePolicy() {
+    const { preset, foldConservatism, activeWorkHysteresis } = this.settings;
+    const uncachedObserved = this.consecutiveUncachedRequests >= 3;
+    this.tier = { preset, ...resolveModelConservatism(this.modelId, foldConservatism, preset,
+      activeWorkHysteresis, this.regime, uncachedObserved) };
     const config = {
-      ...this.tier, usableWindow: Math.max(1, window - reserve), rates: this.rates,
-      cliff: resolvePricingCliff(id), cacheWriteMultiplier: this.cacheWriteMultiplier, planUrgentWork,
+      ...this.tier, usableWindow: this.usableWindow, rates: this.rates, billingMode: this.regime,
+      rentCost: this.unmetered ? zeroRent : undefined,
+      cliff: this.unmetered ? undefined : resolvePricingCliff(this.modelId),
+      cacheWriteMultiplier: this.cacheWriteMultiplier, planUrgentWork, economicRelief,
     };
     if (this.policy) this.policy.updateConfig(config);
     else this.policy = new PolicyController(config);
-    return this;
+  }
+
+  get brakingMargin() {
+    return this.policy.est.getBrakingMargin(this.usableWindow, POLICY_PRIORS.DEFAULT_READ_HARD_CAP);
   }
 
   invalidate(reason) {
@@ -138,8 +199,17 @@ export class PenroSessionController {
     this.stallNotified = false;
   }
 
-  underPressure(usage) {
-    const window = usage?.contextWindow;
+  projectedUsage(usage) {
+    // A confirmed edit may reach the projection before Pi refreshes its usage snapshot.
+    if (!this.usage?.pendingSavings || usage?.tokens !== this.usage.tokens) return usage;
+    const projected = { ...usage, tokens: this.latest };
+    if (usage.contextWindow > 0 && "percent" in usage) projected.percent = 100 * projected.tokens / usage.contextWindow;
+    return projected;
+  }
+
+  underPressure(reported) {
+    const usage = this.projectedUsage(reported);
+    const window = this.usableWindow ?? usage?.contextWindow;
     return Number.isFinite(usage?.tokens) && usage.tokens >= resolvePressureTokens(window, resolveStartTokens(window));
   }
 
@@ -155,11 +225,19 @@ export class PenroSessionController {
   resetRejections() {
     this.resetProgress();
     this.resetIgnores();
-    this.postFoldUntil = 0;
+    this.lastL3Step = this.lastL2Step = -POST_FOLD_GAP;
     this.exchangeTokens = 0;
     this.strikes = this.consecutive = this.cooldown = 0;
     this.paused = false;
     this.pauseNotified = false;
+  }
+
+  get postFoldUntil() {
+    return Math.max(this.lastL3Step + POST_FOLD_GAP, this.lastL2Step + LOCAL_GAP);
+  }
+
+  get deferL2() {
+    return !!this.grant || !!this.intent || this.steps < this.lastL3Step + LOCAL_GAP;
   }
 
   foldPaused() {
@@ -200,9 +278,10 @@ export class PenroSessionController {
     this.prepared = undefined;
     this.userSource = undefined;
     this.stats.native++;
+    this.persistCounters?.();
     this.failedRanges.clear();
     this.cancelPendingEdits();
-    this.latest = 0;
+    this.usage = undefined;
     this.resetRejections();
     this.policy?.resetStepBaseline();
     this.policy?.onCompacted({ kind: "native", removedTokens: 0, summaryTokens: 0, removedSummaryCount: 0 });
@@ -212,6 +291,7 @@ export class PenroSessionController {
     if (this.pending.has(target) || this.resolved.has(target)) return;
     this.stats.offloads++;
     this.stats.saved += saved;
+    this.persistCounters?.();
     this.pending.set(target, { step: this.steps, file: path && basename(path), registeredAt: this.policy.registerOffload() });
     if (this.pending.size > 256) this.pending.delete(this.pending.keys().next().value);
   }
@@ -256,12 +336,24 @@ export class PenroSessionController {
     if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false) this.stats.miss++;
   }
 
-  recordUsage(message) {
+  recordUsage(message, completed = true) {
     const u = message?.usage;
     if (!u || ["aborted", "error"].includes(message.stopReason)) return;
     const cached = u.cacheRead ?? u.input_tokens_details?.cached_tokens ?? 0;
     const input = u.input_tokens ?? u.input + cached + (u.cacheWrite ?? 0);
-    if (!Number.isSafeInteger(input) || input < cached) return;
+    // A subsequent response can have exactly the same count as the last one.
+    // Retain Pi's total (including trailing messages), not just the input count.
+    if (completed && this.usage && (this.proposed || this.usage.pendingSavings) &&
+        (u.totalTokens > 0 || (Number.isSafeInteger(input) && input > 0))) {
+      this.observeHostUsage(this.usage.tokens);
+    }
+    if (!Number.isSafeInteger(input) || !Number.isSafeInteger(cached) || cached < 0 || input < cached) return;
+    if (input >= 4096) {
+      this.observedRequests++;
+      this.observedCacheReads += cached;
+      this.consecutiveUncachedRequests = cached > 0 ? 0 : this.consecutiveUncachedRequests + 1;
+      if (this.regime === "unlisted_cloud") this.updatePolicy();
+    }
     this.stats.input += input;
     this.stats.cached += cached;
     this.stats.peak = Math.max(this.stats.peak, input);
@@ -377,7 +469,7 @@ export class PenroSessionController {
             textOf(message.content) === expected.get(sourceId)) confirmed.add(sourceId);
       }
       const applied = proposed.cuts.filter(cut => confirmed.has(cut.targetId));
-      if (applied.length) this.onLocalPrune(applied, items);
+      if (applied.length) this.onLocalPrune(applied, items, proposed.usageReflected);
       else if (proposed.turnUsage) this.trackProgress(proposed.turnUsage);
       return;
     }
@@ -402,16 +494,20 @@ export class PenroSessionController {
 
     // A correction replaces the exchange itself, leaving no receipt to price.
     const correction = applied[0].correction;
-    const exchange = correction ? 0 : projectedExchangeTokens(items, proposed);
+    const exchange = correction ? { tokens: 0, valid: true } : projectedExchange(items, proposed);
     const gross = applied.reduce((sum, { observation }) =>
       sum + observation.removedTokens - observation.summaryTokens, 0);
-    if (exchange === undefined || (!correction && gross - exchange < proposed.minimumSaving)) {
-      this.backoff(applied.map(p => p.range), exchange === undefined ? "stale_boundary" : "exchange_cost");
+    // The projection has already changed, even when the final exchange
+    // invalidates the economic offer. Rebase exactly once before scoring it.
+    const savedTokens = gross - exchange.tokens;
+    if (this.usage && !proposed.usageReflected) this.usage.pendingSavings += savedTokens;
+    this.resetRejections();
+    this.lastL3Step = this.steps;
+    this.exchangeTokens = exchange.tokens;
+    if (!exchange.valid || (!correction && savedTokens < proposed.minimumSaving)) {
+      this.backoff(applied.map(p => p.range).filter(Boolean), exchange.valid ? "exchange_cost" : "stale_boundary");
       return;
     }
-    this.resetRejections();
-    this.postFoldUntil = this.steps + POST_FOLD_GAP;
-    this.exchangeTokens = exchange;
     if (correction) {
       this.log({ event: "correction", target: applied[0].target });
       return;
@@ -422,13 +518,15 @@ export class PenroSessionController {
       this.policy.onCompacted(observation);
       this.log({ event: "stage_fold", target: plan.target, ...observation });
     }
-    this.stats.saved += gross - exchange;
+    this.stats.foldCalls++;
+    this.stats.saved += savedTokens;
+    this.persistCounters?.();
     if (applied.length === proposed.plans.length) {
       this.receipts.set(proposed.exchangeIds[0], proposed.callId);
     }
   }
 
-  onLocalPrune(cuts, items) {
+  onLocalPrune(cuts, items, usageReflected = false) {
     this.resetProgress();
     this.invalidateProjection();
     const inv = inventoryContext(groupsOf(items));
@@ -438,9 +536,13 @@ export class PenroSessionController {
       const index = items.findIndex(item => item.sourceId === cut.targetId);
       savings[index < latestUser ? "done" : "active"] += cut.tokens - cut.cardTokens;
     }
-    const delta = -savings.done - savings.active;
+    const savedTokens = savings.done + savings.active;
+    const delta = -savedTokens;
+    if (this.usage && !usageReflected) this.usage.pendingSavings += savedTokens;
+    this.lastL2Step = this.steps;
     this.stats.cuts += cuts.length;
-    this.stats.saved -= delta;
+    this.stats.saved += savedTokens;
+    this.persistCounters?.();
     this.policy.onSurfaceDelta(delta);
     if (savings.done) this.policy.onLocalWorkPruned("done", inv.completedTokens, savings.done);
     if (savings.active) this.policy.onLocalWorkPruned("active", inv.activeTotalTokens, savings.active);
@@ -465,12 +567,19 @@ export class PenroSessionController {
     this.invalidate();
     this.lastRequest = { step: this.steps, key };
     const measured = groups.reduce((sum, g) => sum + g.tokens, 0);
-    const quiet = this.steps < Math.max(this.noticeCooldown, this.postFoldUntil);
+    const quiet = this.steps < this.noticeCooldown;
+    const postCompaction = this.steps < this.postFoldUntil;
     const allowUrgent = this.steps >= this.urgentCooldown;
-    const minimumRelief = this.steps < this.postFoldUntil ? this.exchangeTokens + MIN_URGENT_RELIEF : 0;
+    const afterFold = this.steps < this.lastL3Step + POST_FOLD_GAP;
+    const minimumRelief = afterFold ? this.exchangeTokens + MIN_URGENT_RELIEF : 0;
+    // Reuse range costs only within this projection. The final grant can still
+    // shrink after failed ranges or the prior invitation restrict its scope.
+    const economicMemo = { runs: new Map(), views: new Map() };
     const decision = this.policy.decide(groups, Math.max(measured, this.latest), {
-      quiet, allowUrgent, minimumRelief, deferNotice: true,
+      quiet, postCompaction, allowUrgent, minimumRelief, deferNotice: true, economicMemo,
     });
+    if (postCompaction && !decision.urgent) return;
+    if (this.unmetered && !decision.urgent && !follow) return;
     const anchor = groups.at(-1);
     if (follow && (follow.step !== this.steps || follow.anchor !== anchor?.id || !anchor.complete || !anchor.maintenance)) return;
     if (!follow && (!allowUrgent || (quiet && !decision.urgent))) return;
@@ -495,17 +604,18 @@ export class PenroSessionController {
       const blocked = this.blockedIds(groups, budget);
       scope = { ...decision, authorizedIds: decision.authorizedIds.filter(id => !blocked.has(id)) };
     }
-    const grant = makeGrant(groups, scope, this.tier, prior, this.log, this.policy.est);
+    const grant = makeGrant(groups, scope, this.tier, prior, this.log, this.policy.est,
+      economicMemo.runs.size ? economicMemo : undefined);
     if (!grant) return;
     // Only a meaningful reduction in the *visible* ranges may interrupt
     // post-fold pacing. Budget for both a checkpoint and the next exchange.
-    const bypass = this.steps < this.postFoldUntil && (decision.urgent || prior?.bypass);
+    const bypass = afterFold && (decision.urgent || prior?.bypass);
     if (bypass && grant.relief < minimumRelief) return;
     this.grant = { ...grant, key, budget, bypass, retry: follow?.kind === "retry" };
     this.noticeDelivered = follow?.kind !== "search";
     if (this.noticeDelivered) {
       this.resetProgress();
-      this.policy.onNoticeDelivered(decision);
+      this.policy.onNoticeDelivered(decision, grant.decision);
       return grant.notice;
     }
   }
@@ -528,7 +638,7 @@ export class PenroSessionController {
       // Explicit experimental revisions may grow a checkpoint. They cannot
       // waive the urgent bypass minimum or subsidize an ordinary fold.
       const revision = !bypass && plans.every(p => p.correction || p.override);
-      const minimumSaving = bypass ? MIN_URGENT_RELIEF : 1;
+      const minimumSaving = bypass ? MIN_URGENT_RELIEF : Math.max(1, this.grant.minimumSaving ?? 0);
       const exchangeBudget = revision ? undefined : saved - minimumSaving;
       if (!revision && active.tokens + estimateTokens(JSON.stringify(receipt)) > exchangeBudget) {
         this.backoff(plans.map(p => p.range), "exchange_cost");

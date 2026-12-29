@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { checkpoint, checkpointId, checkpointMinima, checkpointMinimum, directoryText } from "./penro-directory.js";
 import { estimateTokens, isGenuineUserMessage, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
-import { deletionBoundaryError, fidelityContract, inventoryContext, safeFoldGroups } from "./penro-policy.js";
+import { deletionBoundaryError, fidelityContract, inventoryContext, MAX_ECON_FOLD_CHANGES, safeFoldGroups } from "./penro-policy.js";
 import { RECALL_MAX_BYTES, rememberOriginal, sha256 } from "./shadow.mjs";
 
 const calls = m => m?.role === "assistant" && Array.isArray(m.content)
@@ -17,6 +17,12 @@ function cue(text) {
 }
 export const groupFingerprint = group => sha256(JSON.stringify([group.ids, group.messages]));
 const MAX_FOLD_CHANGES = 8;
+export { MAX_ECON_FOLD_CHANGES };
+
+function changeLimit(decision) {
+  return decision.urgent || decision.cliffTriggered || decision.mode === "cliff" || decision.mode === "urgent"
+    ? MAX_FOLD_CHANGES : MAX_ECON_FOLD_CHANGES;
+}
 const MAX_NOTICE_TOKENS = 800;
 
 function profitable(range, urgent) {
@@ -411,6 +417,7 @@ function contiguousWindows(runs, order) {
 }
 
 function bestNotice(parts, order, decision, tier, tailForWork) {
+  const maxChanges = decision.maxChanges ?? changeLimit(decision);
   const work = contiguousWindows(parts.work, order.work);
   const summaries = contiguousWindows(parts.summary, order.summary);
   // Omit the tail ID for a lower bound. The final render is authoritative.
@@ -423,7 +430,7 @@ function bestNotice(parts, order, decision, tier, tailForWork) {
       const count = w.blocks.length + s.blocks.length;
       // For fixed work, later summary windows cannot improve this score.
       if (best && (relief < best.relief || (relief === best.relief && count >= best.shown.length))) break;
-      if (!count || count > MAX_FOLD_CHANGES) continue;
+      if (!count || count > maxChanges) continue;
       if (w.blocks.length && s.blocks.length && mixedFloor + w.cost + s.cost > MAX_NOTICE_TOKENS * 4) continue;
       const shown = [...w.blocks, ...s.blocks].sort((a, b) => a.index - b.index);
       const entries = shown.map(r => r.entry).join(", ");
@@ -468,7 +475,7 @@ function selectRanges(groups, eligible, est, decision, tier, { prior, log, tailF
   }
   const parts = { work: [], summary: [] };
   for (const run of runs) {
-    // Within one urgent decision a run is a gapless slice of a fixed
+    // Within one decision a run is a gapless slice of a fixed
     // projection. Positions identify occurrences even with duplicate IDs.
     const start = run[0].index, end = run.at(-1).index;
     let cached = memo?.runs.get(start);
@@ -492,6 +499,14 @@ function activeTail(groups) {
   const next = new Map(timeline.map((g, i) => [g, i + 1]));
   const maintenance = active.find(g => g.maintenance)?.id;
   return last => timeline[next.get(last) ?? 0]?.id ?? maintenance;
+}
+
+// A change covers a whole contiguous range. Use the same archive, ordering,
+// notice-size and change limits as makeGrant, not a slice of the raw groups.
+export function economicRelief(groups, work, summaries, est, tier, memo) {
+  const candidates = new Set([...work, ...summaries]);
+  const protectedTailStartId = activeTail(groups)(work.at(-1));
+  return selectRanges(groups, g => candidates.has(g), est, { protectedTailStartId }, tier, { memo }).relief;
 }
 
 // Price urgent alternatives before one can preempt another. Use group identity
@@ -552,12 +567,15 @@ function renderNotice(entries, { work, summaries, tail }, decision, tier) {
   ].join("\n");
 }
 
-export function makeGrant(groups, decision, tier, prior, log, est) {
+export function makeGrant(groups, decision, tier, prior, log, est, memo) {
   const user = activeUser(groups);
   if (!user || (prior && prior.user !== user)) return;
+  const maxChanges = prior?.maxChanges ?? changeLimit(decision);
   const { shown, order, notice, relief } = selectRanges(groups, authorizedGroup(groups, decision), est,
-    decision, tier, { prior, log });
-  if (!notice) return;
+    { ...decision, maxChanges }, tier, { prior, log, memo });
+  // Backoff and follow-up scopes can reduce the visible grant further.
+  const minimumSaving = prior?.minimumSaving ?? decision.minimumSaving ?? 0;
+  if (!notice || relief < minimumSaving) return;
   const spans = new Map(), blocks = new Map();
   for (const [i, range] of shown.entries()) for (const g of range.groups) {
     spans.set(g.id, groupFingerprint(g));
@@ -565,7 +583,7 @@ export function makeGrant(groups, decision, tier, prior, log, est) {
   }
   const visible = id => spans.has(id);
   return {
-    relief,
+    relief, maxChanges, minimumSaving,
     ranges: shown.map(({ kind, tokens, minimum, groups }) => ({
       kind, tokens, minimum, startId: groups[0].id, endId: groups.at(-1).id,
     })),
@@ -628,7 +646,8 @@ function largestBlockHint(groups, grant, safe) {
 }
 
 export function planFold(groups, grant, changes) {
-  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES) throw Error("Expected 1–8 changes");
+  const limit = grant?.maxChanges ?? changeLimit(grant?.decision ?? {});
+  if (!Array.isArray(changes) || !changes.length || changes.length > limit) throw Error("Expected 1–" + limit + " changes");
   changes = changes.map(normalizeRange);
   if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   const safe = safeFoldGroups(groups, authorizedGroup(groups, grant.decision));

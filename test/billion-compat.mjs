@@ -47,6 +47,8 @@ Object.assign(process.env, {
   BILI_CONFIG_FILE: config, BILI_SESSIONS_DIR: join(root, "bili-sessions"), ACP_AUTO_UPDATE: "0",
   XDG_CONFIG_HOME: join(root, "config"), XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"),
   XDG_STATE_HOME: join(root, "state"), PI_CODING_AGENT_DIR: join(root, "agent"),
+  // Keep L2 eligible on the loopback fixture so zero edits prove Billion took over.
+  PI_LIVE_COMPACT_BILLING_MODE: "metered",
   PI_LIVE_COMPACT_START: "1000", PI_LIVE_COMPACT_GUARD_USER_SPANS: "0", PI_LIVE_COMPACT_SHADOW: shadow, PI_LIVE_COMPACT_LOG: log,
   PI_LIVE_COMPACT_SETTLE_SWEEP: "1",
 });

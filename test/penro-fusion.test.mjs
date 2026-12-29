@@ -46,7 +46,7 @@ function setup(t, env = {}) {
   });
   const ctx = {
     model: { id: "glm-5.3-flash", api: "openai-completions" },
-    getContextUsage: () => ({ tokens: 198000, contextWindow: 200000 }),
+    getContextUsage: () => ({ tokens: 182000, contextWindow: 200000 }),
     sessionManager: { getSessionId: () => "test", buildSessionProjection: () => ({ entries }) },
   };
   const add = (id, message) => entries.push({ sourceEntry: { id }, messages: [message] });
@@ -71,7 +71,7 @@ function setup(t, env = {}) {
 }
 
 test("Classic registers only original hooks and preserves the adaptive task boundary", t => {
-  const f = setup(t, { INGRESS_OFFLOAD: "0", STAGE_FOLD: "false" });
+  const f = setup(t, { INGRESS_OFFLOAD: "0", STAGE_FOLD: "false", KEEP_ROUNDS: "0", GUARD_USER_SPANS: "1" });
   assert.equal(f.hooks.tool_result, undefined);
   assert.equal(f.hooks.context, undefined);
   assert.deepEqual(f.tools, {});
@@ -370,7 +370,7 @@ test("L1 configured floor and fast path, storage failure leaves original intact"
 });
 
 test("L2 retains ingress pointers and retires only confirmed net reductions before L3", async t => {
-  const f = setup(t, { CHUNK_MIN: "200" });
+  const f = setup(t, { CHUNK_MIN: "200", GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
   f.user("old");
   const preview = f.hooks.tool_result(event("one", "x".repeat(100000)), f.ctx);
@@ -410,7 +410,7 @@ test("L2 rewrite ratio accepts zero and positive overrides and defaults to eight
 });
 
 function longRewrite(t, count) {
-  const f = setup(t, { GUARD_USER_SPANS: "1", STAGE_FOLD: "0" });
+  const f = setup(t, { GUARD_USER_SPANS: "1", STAGE_FOLD: "0", KEEP_ROUNDS: "0" });
   const usage = { tokens: 200000, contextWindow: 1000000 };
   f.ctx.getContextUsage = () => usage;
   f.user("old");
@@ -697,6 +697,7 @@ test("only a confirmed fold clears ignores and starts an eight-step quiet window
 
 test("an urgent fold remains available immediately after a confirmed commit", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
   history(f, 2);
   assert.match(f.notice(), /ritem0\.\.ritem1/);
   const { drafts } = await submit(f, fold().changes);
@@ -901,7 +902,7 @@ test("L2 proportional rent retirement and repeated context callbacks do not coun
   c.onLocalPrune([{ targetId: "a", tokens: 2000, cardTokens: 1000 }], items);
   assert.equal(c.policy.rentDone, rent / 2);
   assert.equal(c.policy.est.prevLatest, 29000);
-  assert.equal(c.latest, 30000);
+  assert.equal(c.latest, 29000);
 });
 
 test("read-only in-memory host never creates an archive or issues a fold notice", async t => {
@@ -1053,7 +1054,7 @@ test("notice filters unprofitable and over-budget blocks without granting hidden
   const groups = groupsOf(items);
   const work = groups.filter(g => g.kind === "work").map(g => g.id);
   const summaries = ["xfirst", "xlast"];
-  const decision = { authorizedIds: [...summaries, ...work], authorizedWorkIds: work, authorizedSummaryIds: summaries };
+  const decision = { urgent: true, authorizedIds: [...summaries, ...work], authorizedWorkIds: work, authorizedSummaryIds: summaries };
   const grant = makeGrant(groups, decision, { preset: "latest", fidelityContract: true });
   assert.ok(estimateTokens(grant.notice) <= 800);
   const blocks = grant.notice.match(/ra\d\.\.rb\d/g);
@@ -1200,6 +1201,7 @@ test("pure deletion archives all messages, charges projected savings and guards 
   assert.deepEqual(JSON.parse(readShadowRecord(ref, "test").text), original);
   assert.ok((await f.execute({ action: "read", target: queued[0] + "#L1-L8" })).details.bytes);
   f.apply(drafts);
+  f.ctx.model.contextWindow = 200000;
   const guard = (reason, ...entries) => f.hooks.session_before_compact({
     reason, branchEntries: [{ type: "message", id: "tool", message: assistant }, ...entries],
   }, f.ctx);
@@ -1330,7 +1332,8 @@ test("L3-paused stays visible across cooldown and warns once at the configured p
   await f.command("enable");
   await f.command("unfreeze");
   f.hooks.before_agent_start({}, f.ctx);
-  const usage = { tokens: 198999, contextWindow: 200000 };
+  const warnAt = Math.floor(0.995 * (200000 - 16384));
+  const usage = { tokens: warnAt - 1, contextWindow: 200000 };
   f.ctx.getContextUsage = () => usage;
   assert.equal(f.notice(), undefined);
   assert.match(status.at(-1), /L3-paused/);
@@ -1342,7 +1345,7 @@ test("L3-paused stays visible across cooldown and warns once at the configured p
   assert.match(warnings[0], /L3 stage fold.*paused.*high context pressure.*\/compact.*automatic compaction.*if enabled/i);
   f.hooks.before_agent_start({}, f.ctx);
   for (let i = 0; i < 7; i++) {
-    usage.tokens = i === 1 ? 198999 : 199000;
+    usage.tokens = i === 1 ? warnAt - 1 : warnAt;
     assert.equal(f.notice(), undefined);
     assert.equal(f.notice(), undefined);
     f.round("step" + i, text("ok"));
@@ -1579,7 +1582,7 @@ test("Classic mode still cuts completed work with the status bar disabled", t =>
 });
 
 test("freeze survives restart, preserves projected cards and pauses all three layers", async t => {
-  const f = setup(t);
+  const f = setup(t, { GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   history(f);
   const preview = f.hooks.tool_result(event("earlier"), f.ctx);
   assert.ok(preview);
@@ -1693,6 +1696,7 @@ test("threshold cancellation ignores an unprojected deletion and near-full lengt
   history(f);
   f.notice();
   const { assistant } = await submit(f, [{ start_id: "ritem0", text: null }]);
+  f.ctx.model.contextWindow = 200000;
   const threshold = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [{ id: "tool", message: assistant }] }, f.ctx);
   assert.equal(threshold(), undefined);
   f.assistant("empty", []);
@@ -1767,7 +1771,7 @@ test("v0.3.2 ignores plain openai-completions reasoning field names in thinkingS
     assert.equal(check({ type: "thinking", thinking: "x", thinkingSignature: sig }, { api: "openai-completions" }), "protected-replay");
   }
   // End-to-end: openai-completions model with reasoning_content runs L2 cuts + L3 fold normally, while guarded route surfaces append-only badge.
-  const f = setup(t);
+  const f = setup(t, { GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   const { status } = observeUi(f);
   f.ctx.model = { id: "hy4-flash", provider: "openai", api: "openai-completions", contextWindow: 200000 };
   f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
@@ -1787,7 +1791,7 @@ test("v0.3.2 ignores plain openai-completions reasoning field names in thinkingS
 });
 
 test("#168 a late guard or stop retains only the cut that Pi actually committed", async t => {
-  const f = setup(t);
+  const f = setup(t, { GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
   history(f, 2);
   f.round("tail");
@@ -1813,7 +1817,7 @@ test("#168 a late guard or stop retains only the cut that Pi actually committed"
 });
 
 test("#155 latest counts archive bodies once across aliases, pages, find and both recall tools", async t => {
-  const f = setup(t, { RECALL: "1" });
+  const f = setup(t, { RECALL: "1", GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   history(f, 2);
   assert.ok(f.notice());
   const { queued: [target] } = await submit(f, fold().changes);
@@ -1837,6 +1841,8 @@ test("#155 latest counts archive bodies once across aliases, pages, find and bot
   await read(target);
   assert.match(await f.command("status"), /miss=2/);
 
+  f.ctx.getContextUsage = () => ({ tokens: 48000, contextWindow: 200000 });
+  for (let i = 0; i < 4; i++) f.boundary("idle", { toolResultEntryIds: [], message: {} });
   f.ctx.getContextUsage = () => ({ tokens: 75000, contextWindow: 200000 });
   f.round("tail");
   assert.ok(f.boundary("tail").entries.length);
@@ -2054,7 +2060,8 @@ const contextCall = (id, args) => ({ ...call(id, toolName), arguments: args });
 
 function pressureSession(tokens, preset = "latest") {
   const usage = { tokens, contextWindow: 200000 };
-  const ctx = { getContextUsage: () => usage };
+  // The 800-token notice fixtures use the standard contract of a listed model.
+  const ctx = { model: { id: "gpt-5.4" }, getContextUsage: () => usage };
   const c = new PenroSessionController({ ...settings(), preset }, () => {}).configure(ctx);
   const items = [
     { sourceId: "old", message: { role: "assistant", content: text("old work".repeat(500)) } },
@@ -2095,6 +2102,7 @@ test("P0-1 a short length stop cannot cancel threshold compaction over system se
   const system = { role: "system", content: "base" };
   f.entries.push({ sourceEntry: { id: "system" }, messages: [system] });
   f.assistant("empty", [], { stopReason: "length" });
+  f.ctx.model.contextWindow = 200000;
   const check = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [] }, f.ctx);
   assert.deepEqual(check(), { cancel: true });
   system.sections = { first: "s".repeat(4 * 100000), removed: null, second: "s".repeat(4 * 86147) };
@@ -2118,6 +2126,7 @@ test("P0-C retained user, custom and toolResult images prevent phantom length ca
   f.entries.push({ sourceEntry: { id: "system" }, messages: [system] },
     { sourceEntry: { id: "images" }, messages: [message] });
   f.assistant("empty", [], { stopReason: "length" });
+  f.ctx.model.contextWindow = 200000;
   const check = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [] }, f.ctx);
   const png = { type: "image", mimeType: "image/png",
     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
@@ -2152,6 +2161,7 @@ test("P0-C small-window length stop respects Pi reserve after a model switch", t
   f.entries[2].messages[0].content = [...text("q".repeat(19000 * 4)), { type: "image", mimeType: "image/png",
     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }];
   f.assistant("short", [], { stopReason: "length" });
+  f.ctx.model.contextWindow = 200000;
   const check = preparation => f.hooks.session_before_compact({ reason: "threshold", branchEntries: [], preparation }, f.ctx);
   assert.deepEqual(check(), { cancel: true });
   f.ctx.model = { provider: "test", id: "small", contextWindow: 32768 };
@@ -2202,7 +2212,7 @@ function separatedWork(bTokens) {
   items.unshift({ sourceId: "a", message: { role: "assistant", content: text("a".repeat(320 * 4)) } },
     { sourceId: "huge", message: sizedWork(9, 1000) },
     { sourceId: "b", message: { role: "assistant", content: text("b".repeat(bTokens * 4)) } });
-  c.postFoldUntil = 8;
+  c.lastL3Step = 0;
   c.exchangeTokens = 150;
   return { c, items, groups: groupsOf(items) };
 }
@@ -2261,7 +2271,7 @@ const workItem = (sourceId, tokens) => ({
 
 test("P0-B at 172800 the 1840-token offer before a barrier cannot stop relaxation at B", () => {
   const { c, items } = pressureSession(172800);
-  c.postFoldUntil = 8;
+  c.lastL3Step = 0;
   c.exchangeTokens = 1700;
   items.splice(0, 1, workItem("A", 2000), { sourceId: "huge", message: sizedWork(9, 1000) });
   items.push(workItem("B", 1000), workItem("C", 5000), workItem("tail", 100));
@@ -2317,7 +2327,7 @@ function summaryPair(barrier) {
 function postFoldSession(exchangeTokens = 1700) {
   const session = pressureSession(172800);
   session.items.shift();
-  session.c.postFoldUntil = 8;
+  session.c.lastL3Step = 0;
   session.c.exchangeTokens = exchangeTokens;
   return session;
 }
@@ -3022,7 +3032,7 @@ test("P0-1 / P1-6 a 9 MiB completed group cannot crowd out 104000 active tokens 
 
 test("P0-1 urgent folds cannot recycle their own exchanges or promote the last real work", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
-  f.ctx.getContextUsage = () => ({ tokens: 176004, contextWindow: 200000 });
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
   history(f, 2);
   f.round("protected", text("last work".repeat(2000)));
   const targets = [];
@@ -3047,6 +3057,7 @@ test("P0-1 urgent folds cannot recycle their own exchanges or promote the last r
 
 test("P0-1 post-fold relief includes the prior maintenance exchange and actual new call", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
   f.user("old");
   f.round("big");
   f.assistant("small", text("a".repeat(1600)));
@@ -3071,6 +3082,7 @@ test("P0-1 post-fold relief includes the prior maintenance exchange and actual n
 
 test("P0-1 an expanded final maintenance receipt cannot turn an urgent bypass into a net loss", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
   history(f, 2);
   assert.ok(f.notice());
   f.apply((await submit(f, fold().changes)).drafts);
@@ -3087,7 +3099,7 @@ test("P0-1 an experimental append cannot claim the retained summary as urgent re
   const { c, items } = pressureSession(198000, "experimental");
   items[0].message.content = summary("abc", 3000);
   items.splice(1, 0, { sourceId: "second", message: { role: "assistant", content: summary("def", 3000) } });
-  c.postFoldUntil = 8;
+  c.lastL3Step = 0;
   assert.match(c.notice(items), /xold\.\.xsecond/);
   const args = { action: "fold", changes: [{ start_id: "xold", text: "A correction", correction: true }] };
   items.push({ sourceId: "tool", message: { role: "assistant", content: [contextCall("call", args)] } });
@@ -3147,6 +3159,7 @@ test("P0-3 a later done decision protects the full active tail after emergency u
   assert.ok(urgent.urgent && urgent.emergencyTailRelaxed);
   assert.ok(urgent.authorizedWorkIds.includes("ra0"));
   for (let i = 0; i < 37; i++) items.push(work("b" + i));
+  items[0] = workItem("old", 16000); // The new done pool clears the routine relief floor.
   const groups = groupsOf(items);
   const decision = p.decide(groups, 172801);
   assert.equal(decision.mode, "done");
@@ -3169,6 +3182,7 @@ test("P0-3 a duplicate last ra0 cannot move the protected boundary past stale ur
   assert.deepEqual(urgent.authorizedWorkIds, ["rold", "ra0", "ra1"]);
   for (let i = 0; i < 36; i++) items.push(workItem("b" + i, 1000));
   items.push(workItem("a0", 1000));
+  items[0] = workItem("old", 16000); // The new done pool clears the routine relief floor.
   const groups = groupsOf(items);
   const decision = p.decide(groups, 172801);
   assert.equal(decision.mode, "done");
@@ -3331,8 +3345,8 @@ test("P1-5 pre-execute schema errors count as rejections for fold and replace, o
   assert.ok(c.notice(items));
 });
 
-test("P1-5 a real concurrent L2 cut narrows the retry to unchanged work", async t => {
-  const f = setup(t, { GUARD_USER_SPANS: "1" });
+async function retryAfterConcurrentCut(t, urgent) {
+  const f = setup(t, { GUARD_USER_SPANS: "1", KEEP_ROUNDS: "0" });
   f.user("old");
   f.assistant("unchanged", text("a".repeat(4000)));
   f.round("cut");
@@ -3346,12 +3360,22 @@ test("P1-5 a real concurrent L2 cut narrows the retry to unchanged work", async 
   const edits = f.boundary("bad").entries;
   assert.deepEqual(edits.map(e => e.targetId), ["rescut"]);
   f.apply(edits);
+  // Without a new host sample the 21K cut takes the projection out of the braking band.
+  if (urgent) f.ctx.getContextUsage = () => ({ tokens: 183000, contextWindow: 200000 });
   const retry = f.notice();
+  if (!urgent) {
+    assert.equal(retry, undefined);
+    assert.equal(f.notice(), undefined);
+    return;
+  }
   assert.match(retry, /runchanged/);
   assert.doesNotMatch(retry, /rcut/);
   assert.equal(f.notice(), retry);
   await assert.rejects(submit(f, fold("rcut").changes), /unauthorized/);
-});
+}
+
+test("P1-5 a concurrent L2 cut narrows an urgent retry to unchanged work", t => retryAfterConcurrentCut(t, true));
+test("a concurrent L2 cut suppresses a retry once the cut relieves physical pressure", t => retryAfterConcurrentCut(t, false));
 
 test("P1-5 an empty fingerprint intersection suppresses a fresh urgent invitation", () => {
   const { c, items } = pressureSession(198000);
@@ -3570,7 +3594,7 @@ test("P1-8 two independent merges keep separate links, ambiguous recipients are 
   const { groups, grant } = rangeFixture([
     ...Array.from({ length: 2 }, () => ({ role: "assistant", content: text("w".repeat(4000)) })),
     ...["abc", "def", "aaa"].map(id => ({ role: "assistant", content: summary(id, 1000) })),
-  ]);
+  ], { urgent: true });
   const changes = [
     { start_id: "r000001", text: null }, { start_id: "r000002", text: "w".repeat(5000) },
     { start_id: "x000003", text: null }, { start_id: "x000004", text: "State" },
@@ -3886,7 +3910,8 @@ for (const [target, finalTokens] of [
     const net = 1002 - finalTokens;
     const status = await f.command("status");
     assert.ok(status.includes("saved " + Math.max(0, net) + " ·"), status);
-    assert.ok(status.includes("L3 folds " + Number(net > 0) + " ·"), status);
+    assert.ok(status.includes("L3 folds " + (net > 0 ? "1 (1 call)" : "0 (0 calls)")), status);
+    f.ctx.model.contextWindow = 200000;
     assert.deepEqual(f.hooks.session_before_compact({
       reason: "threshold", branchEntries: [{ type: "message", id, message: assistant }],
     }, f.ctx), net > 0 ? { cancel: true } : undefined);
@@ -3898,8 +3923,10 @@ for (const [target, finalTokens] of [
 
 test("L3 does not defer native compaction when a loss-making fold reuses a successful call ID", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });
+  f.ctx.getContextUsage = () => ({ tokens: 198000, contextWindow: 200000 });
   history(f, 2);
   const branchEntries = [];
+  f.ctx.model.contextWindow = 200000;
   const threshold = () => f.hooks.session_before_compact({ reason: "threshold", branchEntries }, f.ctx);
   assert.match(f.notice(), /ritem0/);
   const first = await submit(f, fold("ritem0").changes, "first", "fold_1");
@@ -4161,9 +4188,15 @@ test("unavailable usage, aborts, and L2 progress break the high-pressure warning
   quiet();
   step("aborted");
   quiet();
-  f.round("big");
+  // Save more than the gap between 182K and 85% of the 183,616 usable tokens.
+  f.round("big", text(raw + raw));
   f.apply(step().entries);
   f.hooks.agent_settled({}, f.ctx);
+  // Until Pi refreshes the snapshot, the confirmed cut puts usage below pressure.
+  quiet();
+  step();
+  assert.equal(warnings.length, 0);
+  f.ctx.getContextUsage = () => ({ ...high(), tokens: 182001 });
   quiet();
   step();
   assert.equal(warnings.length, 1);

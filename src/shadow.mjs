@@ -446,3 +446,45 @@ export function savePreferences(id, root, { preset, frozen, enabled, panel, stat
 export function vaultDirectory(id, root = shadowRoot()) {
   return join(resolve(root), "v3", sessionKey(id));
 }
+
+// Adapted from Penro Loop v1.2.1 integrations/pi-cache.ts. Counters are
+// auxiliary. A failed write must never change the outcome of a projected edit.
+const counterFields = ["saved", "cuts", "folds", "foldCalls", "native", "offloads"];
+
+function countersOf(value) {
+  if (!counterFields.every(k => Number.isSafeInteger(value?.[k]) && value[k] >= 0) ||
+      value.foldCalls > value.folds || (value.foldCalls === 0 && value.folds !== 0)) return;
+  return Object.fromEntries(counterFields.map(k => [k, value[k]]));
+}
+
+export function loadCounters(id, root = shadowRoot()) {
+  if (!id) return;
+  try {
+    const dir = sessionDirectory(root, "v3", sessionKey(id));
+    if (!dir) return;
+    const bytes = readRegularFile(join(dir, "counters.json"), META_MAX_BYTES);
+    if (!bytes) return;
+    const data = JSON.parse(bytes.toString("utf8"));
+    if (data?.version === 1 && data.session === id) return countersOf(data.value);
+  } catch { /* Invalid counters never block a session. */ }
+}
+
+export function saveCounters(id, root, stats) {
+  if (!id || !root) return false;
+  const value = countersOf(stats);
+  if (!value) return false;
+  const dir = vaultDirectory(id, root);
+  const target = join(dir, "counters.json");
+  const staging = target + "." + randomUUID();
+  try {
+    const bytes = JSON.stringify({ version: 1, session: id, value });
+    if (Buffer.byteLength(bytes) > META_MAX_BYTES) return false;
+    makePrivateDirectory(root);
+    makePrivateDirectory(join(root, "v3"));
+    makePrivateDirectory(dir);
+    writeFileSync(staging, bytes, { mode: 0o600, flag: "wx" });
+    try { renameSync(staging, target); }
+    finally { rmSync(staging, { force: true }); }
+    return true;
+  } catch { return false; }
+}

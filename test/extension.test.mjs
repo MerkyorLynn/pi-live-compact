@@ -434,20 +434,22 @@ test("default adaptive guard skips active single-user task below pressure, batch
   });
   const { handlers, ctx } = setup();
   const oneTask = [user("t1"), ...round("a1"), ...round("a2"), ...round("a3"), ...round("a4"), ...round("a5")];
-  const lowCtx = { ...ctx, getContextUsage: () => ({ tokens: 100_000, contextWindow: 1_000_000 }) };
-  // Below 85% (850k): active single-user task stays verbatim (zero mid-task rereads).
+  const lowCtx = { ...ctx, getContextUsage: () => ({ tokens: 400_000, contextWindow: 1_000_000 }) };
+  // Below 75% of the usable budget the two most recent user spans are protected.
   assert.equal(handlers.turn_end(boundary({ turnIndex: 1, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), lowCtx), undefined);
-  // Once user sends t2, entire completed t1 is flushed in one batch while t2 stays raw.
+  // At medium pressure only the active user span remains guarded.
   const twoTasks = [...oneTask, user("t2"), ...round("b1"), ...round("b2"), ...round("b3"), ...round("b4")];
-  const r2 = handlers.turn_end(boundary({ turnIndex: 2, toolResultEntryIds: ["b4"], context: { contextEntries: twoTasks } }), lowCtx);
+  const followUp = boundary({ turnIndex: 2, toolResultEntryIds: ["b4"], context: { contextEntries: twoTasks } });
+  assert.equal(handlers.turn_end(followUp, lowCtx), undefined);
+  const r2 = handlers.turn_end(followUp, { ...ctx, getContextUsage: () => ({ tokens: 800_000, contextWindow: 1_000_000 }) });
   assert.deepEqual(r2.entries.map((e) => e.targetId), ["a1", "a2", "a3", "a4", "a5"]);
-  // At >= 85% pressure (850k): relaxes guard and compacts old rounds inside active task (keeping latest 3).
-  const highCtx = { ...ctx, getContextUsage: () => ({ tokens: 850_000, contextWindow: 1_000_000 }) };
+  // Inside the braking band, retain the latest three rounds regardless of task.
+  const highCtx = { ...ctx, getContextUsage: () => ({ tokens: 980_000, contextWindow: 1_000_000 }) };
   const r3 = handlers.turn_end(boundary({ turnIndex: 3, toolResultEntryIds: ["a5"], context: { contextEntries: oneTask } }), highCtx);
   assert.deepEqual(r3.entries.map((e) => e.targetId), ["a1", "a2"]);
   const lastTurn = loggedEvents().filter((e) => e.event === "turn").at(-1);
   assert.equal(lastTurn.guardUserSpans, 0);
-  assert.equal(lastTurn.pressureTokens, 850_000);
+  assert.equal(lastTurn.pressureTokens, Math.floor(0.85 * 983_616));
 });
 
 test("commandless Billion inline owns L1, L2 and L3 while both recall tools keep working", async t => {
@@ -470,7 +472,7 @@ test("commandless Billion inline owns L1, L2 and L3 while both recall tools keep
     registerTool(tool) { tools[tool.name] = tool; },
   });
   const entries = contextEntries();
-  const ctx = { getContextUsage: () => ({ tokens: 198000, contextWindow: 200000 }), sessionManager: {
+  const ctx = { getContextUsage: () => ({ tokens: 180000, contextWindow: 200000 }), sessionManager: {
     getSessionId: () => id, buildSessionProjection: () => ({ entries }),
   } };
   hooks.session_start({}, ctx);

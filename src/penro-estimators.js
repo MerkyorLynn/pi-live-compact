@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.1 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 /**
  * Bounded Cold-Start & Online-Adaptive Estimators for Penro Loop paper-v1
@@ -66,6 +66,12 @@ export const POLICY_PRIORS = {
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
+}
+
+export function brakingBounds(usableWindow, readHardCap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP) {
+  const winCap = Math.max(1, Math.round(POLICY_PRIORS.MAX_BRAKING_FRACTION * usableWindow));
+  const ceiling = Math.min(winCap, POLICY_PRIORS.MAX_BRAKING_READS * readHardCap);
+  return { floor: Math.min(ceiling, readHardCap), ceiling };
 }
 
 /**
@@ -150,15 +156,13 @@ export class SessionEstimators {
   }
 
   onUserTurn() {
-    // Age latest feedback once per evaluated user turn, never per tool step or idle turn.
-    const quietWork = !this.paper && !this.experimental && this.stageCalls > 0 &&
-      !this.missedThisTurn && this.archiveMisses > 0;
-    if (quietWork || (this.experimental && !this.missedThisTurn)) {
-      this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
-    }
-    if (quietWork) this.archiveMisses *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
-    if (this.experimental) this.decayFeedback();
     this.stageCalls = 0;
+    if (this.experimental) {
+      if (!this.missedThisTurn) {
+        this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+      }
+      this.decayFeedback();
+    }
     this.missedThisTurn = false;
   }
 
@@ -301,12 +305,10 @@ export class SessionEstimators {
   /** Strictly bounded braking margin: [min(readHardCap, 0.35*W), min(2*readHardCap, 0.35*W)]. */
   getBrakingMargin(usableWindow, readHardCap) {
     const { gP90, gMax } = this.getStepStats();
-    const winCap = Math.round(POLICY_PRIORS.MAX_BRAKING_FRACTION * usableWindow);
-    const upperCap = Math.min(winCap, POLICY_PRIORS.MAX_BRAKING_READS * readHardCap);
-    const lowerFloor = Math.min(upperCap, readHardCap);
+    const { floor, ceiling } = brakingBounds(usableWindow, readHardCap);
     const raw =
       Math.max(Math.round(POLICY_PRIORS.BRAKING_P90_MULT * gP90), gMax) + POLICY_PRIORS.USER_TURN_PADDING;
-    return clamp(raw, lowerFloor, upperCap);
+    return clamp(raw, floor, ceiling);
   }
 
   expectedSummaryOut(removedTokens) {

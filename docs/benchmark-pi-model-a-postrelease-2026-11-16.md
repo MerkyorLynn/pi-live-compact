@@ -1,6 +1,6 @@
-# Pi Live Compact 0.1.4 · STEP5 发布后非阻断测评
+# Pi Live Compact 0.1.4 · model-a 发布后非阻断测评
 
-这是 `v0.1.4` 发布后的独立观察项，不改变发布状态，也不作为回滚门禁。固定同一 20 个 WebUniverse 长任务、同一题序和 verifier；插件使用 `step-5-preview`、thinking `high`、1M context、20,000 起切。报告不包含 DSH 数据。
+这是 `v0.1.4` 发布后的独立观察项，不改变发布状态，也不作为回滚门禁。固定同一 20 个 WebUniverse 长任务、同一题序和 verifier；插件使用 `model-a`、thinking `high`、1M context、20,000 起切。报告不包含 DSH 数据。
 
 ## 总表
 
@@ -53,12 +53,12 @@ JSON 还保存每题 Reward、耗时、cacheRead/input/output、gradeRc 和 clea
 - **缓存命中率**：`cacheReadTokens / (cacheReadTokens + inputTokens)`，按 raw session JSONL 的 assistant usage 汇总。
 - **峰值 totalTokens**：raw session 中 `usage.totalTokens` 的最大值。
 - **真实小切**：`context_edit.replacement !== null` 的数量。
-- 这是发布后的 non-blocking 数据：STEP5 在这组固定题上显示了较低峰值和有效小切，但时间、未命中输入和 Rubric 需要单独权衡，不能用它替代 GLM 发布门禁。
+- 这是发布后的 non-blocking 数据：model-a 在这组固定题上显示了较低峰值和有效小切，但时间、未命中输入和 Rubric 需要单独权衡，不能用它替代 GLM 发布门禁。
 
 ## 原始证据
 
-- 发布版插件 progress：`/private/tmp/pi-bench/pi-webuniverse20-step5-release-20261116/progress.jsonl`
-- 发布版插件 raw session：`/private/tmp/pi-bench/pi-webuniverse20-step5-release-20261116/sessions/2026-11-15T19-14-16-413Z_01a1e0a1-b4dd-713b-b6bc-88b755524fdc.jsonl`
-- stock progress：`/private/tmp/pi-bench/pi-webuniverse20-step5-stock-web20/progress.jsonl`
-- stock raw session：`/private/tmp/pi-bench/pi-webuniverse20-step5-stock-web20/sessions/2026-11-14T04-42-51-777Z_01a1d85d-8c01-7318-bdd7-e5d068dc870e.jsonl`
+- 发布版插件 progress：`/private/tmp/pi-bench/pi-webuniverse20-model-a-release-20261116/progress.jsonl`
+- 发布版插件 raw session：`/private/tmp/pi-bench/pi-webuniverse20-model-a-release-20261116/sessions/2026-11-15T19-14-16-413Z_01a1e0a1-b4dd-713b-b6bc-88b755524fdc.jsonl`
+- stock progress：`/private/tmp/pi-bench/pi-webuniverse20-model-a-stock-web20/progress.jsonl`
+- stock raw session：`/private/tmp/pi-bench/pi-webuniverse20-model-a-stock-web20/sessions/2026-11-14T04-42-51-777Z_01a1d85d-8c01-7318-bdd7-e5d068dc870e.jsonl`
 - harness：`/tmp/pi-lc-host/run-pi-webuniverse20-fable.mjs`

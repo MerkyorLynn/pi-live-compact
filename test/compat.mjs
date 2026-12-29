@@ -62,10 +62,10 @@ async function checkHost({ buildSessionProjection, projectContextEntry }, core) 
   const handlers = {};
   piLiveCompact({ on(name, handler) { handlers[name] = handler; }, registerTool() {} });
   const ctx = {
-    getContextUsage: () => ({ tokens: 48000, contextWindow: 200000 }),
+    getContextUsage: () => ({ tokens: 145000, contextWindow: 200000 }),
     sessionManager: { getSessionId: () => "compat", isPersisted: () => false },
   };
-  // Active single-user task below pressure (85% = 170k) stays protected.
+  // Between 75% and the braking band, only the active user span stays protected.
   assert.equal(await handlers.turn_end(boundary(1), ctx), undefined);
   append({ type: "message", message: { role: "user", content: "Start a follow-up task." } }, "user-2");
   append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call-7", name: "bash", arguments: {} }] } }, "call-7");
@@ -97,7 +97,7 @@ async function checkHost({ buildSessionProjection, projectContextEntry }, core) 
   assert.deepEqual(convertToLlm([excluded]), []);
   first.context.contextEntries.push({ sourceId: "excluded", messages: [excluded] });
   const { entries: edits } = await handlers.turn_end(first, ctx);
-  assert.deepEqual(edits.map((edit) => edit.targetId), ["result-1", "result-2", "result-3", "result-4", "result-5", "result-6"]);
+  assert.deepEqual(edits.map((edit) => edit.targetId), ["result-1", "result-2", "result-3", "result-4"]);
   for (const edit of edits) {
     const source = entries.find((entry) => entry.id === edit.targetId);
     assert.ok(isCard(projectContextEntry(source, edit)[0].content));
@@ -105,7 +105,8 @@ async function checkHost({ buildSessionProjection, projectContextEntry }, core) 
   }
   const second = boundary2(3);
   const projected = new Map(second.context.contextEntries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
-  for (let round = 1; round <= 6; round++) assert.ok(isCard(projected.get(`result-${round}`).content));
+  // The protected seventh round is part of the three retained rounds.
+  for (let round = 1; round <= 7; round++) assert.equal(isCard(projected.get("result-" + round).content), round <= 4);
   assert.deepEqual(projected.get("result-7").content, [{ type: "text", text: raw }]);
   assert.equal(await handlers.turn_end(second, ctx), undefined);
 }
@@ -250,11 +251,14 @@ async function checkFold(version, host, core, scope, folder) {
   await checkWire(version, scope, convertToLlm(projected.messages), convertToLlm(outgoing));
   const beforeCompact = handlers.get("session_before_compact")[0];
   const branchEntries = reopened.getBranch();
+  const { estimateProjectedContextTokens, estimateTokens, prepareCompaction, shouldCompact } = await load(join(core, "compaction/compaction.js"));
+  ctx.model.contextWindow = 200000;
+  assert.equal(beforeCompact({ reason: "threshold", branchEntries }, ctx), undefined, "198K still exceeds the native budget");
+  ctx.getContextUsage = () => ({ tokens: estimateProjectedContextTokens(projected, branchEntries).tokens, contextWindow: 200000 });
   assert.deepEqual(beforeCompact({ reason: "threshold", branchEntries }, ctx), { cancel: true });
   assert.equal(beforeCompact({ reason: "manual", branchEntries }, ctx), undefined);
   // Keep the confirmed fold receipt, but add a real system update to the
   // projection. Pi's own estimator must still trigger native compaction.
-  const { estimateTokens, prepareCompaction, shouldCompact } = await load(join(core, "compaction/compaction.js"));
   const count = messages => messages.reduce((n, m) => n + estimateTokens(m), 0);
   // P0-C: a tiny PNG has the same fixed cost as any other retained image.
   const png = { type: "image", mimeType: "image/png",

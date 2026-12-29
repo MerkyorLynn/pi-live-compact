@@ -8,7 +8,7 @@ import { forkInfo, sessionIdOf } from "./pi-session.js";
 import { deferStaleThreshold, hasRoom, phantomLengthThreshold, reserveTokens } from "./pi-compaction.js";
 import { peerOwner } from "./owner.mjs";
 import { createRecallTool } from "./recall.mjs";
-import { loadPreferences, vaultDirectory, hasShadowSession, isPersisted, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot, shadowTarget } from "./shadow.mjs";
+import { loadCounters, saveCounters, loadPreferences, vaultDirectory, hasShadowSession, isPersisted, pinShadowSession, pruneShadow, rememberOriginal, shadowRoot, shadowTarget } from "./shadow.mjs";
 import { logEvent } from "./telemetry.mjs";
 
 function itemsFromProjection(entries) {
@@ -95,12 +95,21 @@ function sessionState(sessionId) {
   return { sessionId, unsupported: false, skipAfterCompact: false, appendOnly: undefined, turnIndex: null, unread: [], pending: [], missed: new Map(), excluded: new Set() };
 }
 
-function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
+function evaluate(event, ctx, items, state, log, isTurn, recallEnabled, deferL2) {
   if (event.entries.some((entry) => entry.type === "compaction")) return { reason: "proposed_compaction" };
-  const usage = ctx.getContextUsage?.();
+  const reported = ctx.getContextUsage?.();
   if (!items.length) return { reason: "empty_projection" };
-  if (!usage || !Number.isFinite(usage.tokens) || !Number.isFinite(usage.contextWindow)) return { reason: "usage_unknown" };
-  const startTokens = resolveStartTokens(usage.contextWindow);
+  if (!Number.isFinite(reported?.tokens) || !Number.isFinite(reported.contextWindow)) return { reason: "usage_unknown" };
+  const penro = state.penro;
+  const usage = penro.projectedUsage(reported);
+  const { usableWindow, brakingMargin } = penro;
+  const l3Active = penro.settings.stageFold && !penro.foldPaused() && !!state.releaseShadow;
+  const braking = usableWindow - brakingMargin;
+  const urgent = usage.tokens >= braking;
+  const startTokens = penro.unmetered ? braking : resolveStartTokens(usableWindow, process.env, { brakingMargin, l3Active });
+  if (usage.tokens >= usableWindow) return { reason: "window_limit", usage, startTokens };
+  if (penro.unmetered && l3Active) return { reason: "local_l3", usage, startTokens };
+  if (!urgent && deferL2) return { reason: "l3_cooldown", usage, startTokens };
   if (usage.tokens < startTokens) return { reason: "below_start", usage, startTokens };
   const compacted = projectionHasCompaction(event.context.contextEntries, items);
   if (compacted && !items.some(({ message }) => isGenuineUserMessage(message))) {
@@ -114,13 +123,10 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   for (const entry of event.entries) {
     if (entry.type === "context_edit") excluded.add(entry.targetId);
   }
-  const pressureTokens = resolvePressureTokens(usage.contextWindow, startTokens);
-  const guardUserSpans = resolveGuardUserSpans(process.env, {
-    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens,
-  });
+  const pressureTokens = Math.min(braking, resolvePressureTokens(usableWindow, startTokens));
+  const guardUserSpans = resolveGuardUserSpans(process.env, { totalTokens: usage.tokens, usableWindow });
   const candidates = selectCuts(items, {
-    totalTokens: usage.tokens, contextWindow: usage.contextWindow, startTokens, guardUserSpans,
-    bigGate: Infinity, compacted, excluded,
+    totalTokens: usage.tokens, usableWindow, startTokens, guardUserSpans, compacted, excluded,
   });
   const persisted = isPersisted(ctx.sessionManager);
   if (!state.releaseShadow && candidates.length) {
@@ -164,8 +170,19 @@ export default function piLiveCompact(pi) {
   const log = (event) => logEvent({ turnIndex: state.turnIndex, ...event });
 
   function controller(ctx) {
-    state.penro ??= new PenroSessionController({ ...config, preset: state.preset ?? config.preset }, log);
-    return state.penro.configure(ctx, pi.getSettings?.() ?? ctx.settings);
+    if (!state.penro) {
+      state.penro = new PenroSessionController({ ...config, preset: state.preset ?? config.preset }, log);
+      if (!state.unsafeFork && isPersisted(ctx.sessionManager)) {
+        const { sessionId, shadowPath } = state;
+        Object.assign(state.penro.stats, loadCounters(sessionId, shadowPath));
+        state.penro.persistCounters = () => {
+          if (state.releaseShadow && !state.owner && state.shadowPath === shadowPath && state.sessionId === sessionId) {
+            saveCounters(sessionId, shadowPath, state.penro.stats);
+          }
+        };
+      }
+    }
+    return state.penro.configure(ctx, pi);
   }
 
   function refresh(ctx) {
@@ -278,12 +295,16 @@ export default function piLiveCompact(pi) {
       const penro = state.penro;
       if (items.length) penro.reconcile(items);
       if (!messages.length || protectedReason(ctx, messages)) return;
-      // Pi resolves model overrides before preparing compaction. A model switch
-      // can leave the previous window in the last usage snapshot.
-      const window = ctx.model?.contextWindow ?? penro.window;
+      // Pi reports the last physical route, not necessarily the next destination.
+      const { api, provider, contextWindow } = ctx.model ?? {};
+      if (api === "pi-virtual" || provider === "virtual" ||
+          !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return;
+      // configure() caps the selected window at the reported window when available.
+      const { window } = penro;
       const compaction = event.preparation?.settings ?? event.compactionSettings ??
         event.settings ?? ctx.compactionSettings;
-      const reserve = reserveTokens(ctx.model, compaction, penro.reserve);
+      const reserve = reserveTokens(ctx.model, compaction, penro.hostReserve);
+      if (penro.latest > window - reserve) return;
       if ((deferStaleThreshold(event, penro.receipts) && hasRoom(messages, window, reserve)) ||
           phantomLengthThreshold(messages, window, reserve)) {
         log({ event: "defer_threshold" });
@@ -405,7 +426,7 @@ export default function piLiveCompact(pi) {
     try {
       if (current(ctx).owner) return;
       const penro = state.penro;
-      if (kind === "turn") penro.recordUsage(event.message);
+      if (kind === "turn") penro.recordUsage(event.message, !event.outcome || event.outcome === "completed");
       if (sessionPaused(state)) {
         if (kind === "turn") state.unread = [...(event.toolResultEntryIds ?? [])];
         return;
@@ -477,6 +498,8 @@ export default function piLiveCompact(pi) {
       }
 
       const hadNotice = penro.noticeDelivered;
+      // observe() revokes a grant at turn end, before L2 evaluates this projection.
+      const { deferL2 } = penro;
       if (isTurn && hybrid) {
         const results = event.toolResults ?? event.toolResultEntryIds.flatMap(id => byId.get(id) ?? []);
         penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath), event.messageEntryId);
@@ -496,7 +519,7 @@ export default function piLiveCompact(pi) {
       }
       const started = performance.now();
       const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [],
-        tails, tailTokens, netSaved, rewriteTokens, maxRewriteRatio } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
+        tails, tailTokens, netSaved, rewriteTokens, maxRewriteRatio } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled, deferL2);
       log({
         event: kind, result: reason, reason, tokens: usage?.tokens ?? null, contextWindow: usage?.contextWindow ?? null,
         startTokens: startTokens ?? null, pressureTokens: Number.isFinite(pressureTokens) ? pressureTokens : null,

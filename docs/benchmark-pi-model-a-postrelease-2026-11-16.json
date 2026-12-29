@@ -1,5 +1,5 @@
 {
-  "title": "Pi Live Compact 0.1.4 post-release STEP5 non-blocking benchmark",
+  "title": "Pi Live Compact 0.1.4 post-release model-a non-blocking benchmark",
   "date": "2026-11-16",
   "status": "post-release-nonblocking",
   "scope": "Pi only; no DSH data.",
@@ -18,7 +18,7 @@
   },
   "model": {
     "provider": "step-plan",
-    "model": "step-5-preview",
+    "model": "model-a",
     "api": "openai-completions",
     "endpoint": "https://api.stepfun.com/step_plan/v1",
     "thinking": "high",
@@ -46,10 +46,10 @@
     "stock": {
       "key": "stock",
       "label": "Pi 原版 stock（已有同题参考）",
-      "root": "/private/tmp/pi-bench/pi-webuniverse20-step5-stock-web20",
+      "root": "/private/tmp/pi-bench/pi-webuniverse20-model-a-stock-web20",
       "source": "Pi 1.5.2 无扩展",
-      "progressPath": "/private/tmp/pi-bench/pi-webuniverse20-step5-stock-web20/progress.jsonl",
-      "sessionPath": "/private/tmp/pi-bench/pi-webuniverse20-step5-stock-web20/sessions/2026-11-14T04-42-51-777Z_01a1d85d-8c01-7318-bdd7-e5d068dc870e.jsonl",
+      "progressPath": "/private/tmp/pi-bench/pi-webuniverse20-model-a-stock-web20/progress.jsonl",
+      "sessionPath": "/private/tmp/pi-bench/pi-webuniverse20-model-a-stock-web20/sessions/2026-11-14T04-42-51-777Z_01a1d85d-8c01-7318-bdd7-e5d068dc870e.jsonl",
       "summary": {
         "tasksCompleted": 20,
         "fullTaskPasses": 13,
@@ -414,10 +414,10 @@
     "plugin": {
       "key": "plugin",
       "label": "Pi + Live Compact 0.1.4（发布后复测）",
-      "root": "/private/tmp/pi-bench/pi-webuniverse20-step5-release-20261116",
+      "root": "/private/tmp/pi-bench/pi-webuniverse20-model-a-release-20261116",
       "source": "v0.1.4 / PI_LIVE_COMPACT_START=20000",
-      "progressPath": "/private/tmp/pi-bench/pi-webuniverse20-step5-release-20261116/progress.jsonl",
-      "sessionPath": "/private/tmp/pi-bench/pi-webuniverse20-step5-release-20261116/sessions/2026-11-15T19-14-16-413Z_01a1e0a1-b4dd-713b-b6bc-88b755524fdc.jsonl",
+      "progressPath": "/private/tmp/pi-bench/pi-webuniverse20-model-a-release-20261116/progress.jsonl",
+      "sessionPath": "/private/tmp/pi-bench/pi-webuniverse20-model-a-release-20261116/sessions/2026-11-15T19-14-16-413Z_01a1e0a1-b4dd-713b-b6bc-88b755524fdc.jsonl",
       "summary": {
         "tasksCompleted": 20,
         "fullTaskPasses": 14,
@@ -795,8 +795,8 @@
   },
   "notes": [
     "This is a post-release observation and does not change or block v0.1.4.",
-    "The plugin run used the released source behavior with STEP5 thinking=high and a 1M context window.",
-    "Stock is the existing same-selection STEP5 reference run; both arms have 20 clean verifier rows.",
+    "The plugin run used the released source behavior with model-a thinking=high and a 1M context window.",
+    "Stock is the existing same-selection model-a reference run; both arms have 20 clean verifier rows.",
     "Compared with stock, the plugin lowered peak totalTokens by 23,219 (3.45%) and produced 98 real cuts, while adding 1,700 seconds and 736,817 uncached input tokens; Rubric was one checkpoint lower and Reward was 0.0034 lower."
   ]
 }

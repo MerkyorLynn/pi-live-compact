@@ -25,7 +25,7 @@ function lines(state, compact = false) {
   return [
     title + " · active " + tokens(latest) + "/" + tokens(window) + " (peak " + tokens(stats.peak) +
       ") · saved " + tokens(stats.saved) + " · cache " + cache,
-    "L2 cuts " + stats.cuts + " · L3 folds " + stats.folds + " · native " + stats.native + " · L1 offload " + stats.offloads,
+    "L2 cuts " + stats.cuts + " · L3 folds " + stats.folds + " (" + stats.foldCalls + (stats.foldCalls === 1 ? " call)" : " calls)") + " · native " + stats.native + " · L1 offload " + stats.offloads,
     "τ=" + policy.getReuseTau().toFixed(1) + " · offload_q=" + policy.getOffloadPrior().toFixed(4) +
       " · miss=" + stats.miss + " · reread=" + stats.reread,
   ];

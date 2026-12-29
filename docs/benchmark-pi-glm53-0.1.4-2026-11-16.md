@@ -67,4 +67,4 @@
 - 候选 raw session：`/tmp/pi-bench/pi-webuniverse20-glm53-rc2-final-20261116/sessions/2026-11-15T18-27-07-326Z_01a1e076-89be-71d2-b97e-88689340a0f0.jsonl`
 - harness：`/tmp/pi-lc-host/run-pi-webuniverse20-fable.mjs`
 
-本报告只记录数据和定义，不把 STEP5 测试作为本次发版阻断项；STEP5 将按用户要求在发版后单独跑并单独报告。
+本报告只记录数据和定义，不把 model-a 测试作为本次发版阻断项；model-a 将按用户要求在发版后单独跑并单独报告。

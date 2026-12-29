@@ -199,9 +199,9 @@ test("does not cut the split suffix until a user appears after compaction", () =
 });
 
 test("resolves a configurable start line without changing the default constants", () => {
-  assert.equal(resolveStartTokens(200000, {}), 48000);
+  assert.equal(resolveStartTokens(200000, {}), 60000);
   assert.equal(resolveStartTokens(200000, { PI_LIVE_COMPACT_START: "20000" }), 20000);
-  assert.equal(resolveStartTokens(200000, { PI_LIVE_COMPACT_START: "0" }), 48000);
+  assert.equal(resolveStartTokens(200000, { PI_LIVE_COMPACT_START: "0" }), 60000);
   assert.equal(resolveGuardUserSpans({}), 0);
   assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "1" }), 1);
 });
@@ -282,7 +282,7 @@ test("parses a window percentage while preserving absolute and automatic thresho
   assert.equal(resolveStartTokens(1_000_000, { PI_LIVE_COMPACT_START: "10%" }), 100_000);
   assert.equal(resolveStartTokens(80_000, { PI_LIVE_COMPACT_START: "12.5%" }), 10_000);
   assert.equal(resolveStartTokens(20_000, { PI_LIVE_COMPACT_START: ".5%" }), 1000);
-  assert.equal(resolveStartTokens(200_000, { PI_LIVE_COMPACT_START: "120%" }), 48_000);
+  assert.equal(resolveStartTokens(200_000, { PI_LIVE_COMPACT_START: "120%" }), 60_000);
   assert.equal(resolveStartTokens(200_000, { PI_LIVE_COMPACT_START: "20000" }), 20_000);
   assert.equal(estimateTokens("ー".repeat(4000)), 6000);
 });
@@ -366,37 +366,39 @@ test("adaptive guard protects the active user span below window pressure and rel
   assert.equal(resolvePressureTokens(1_000_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "50%" }), 500_000);
   assert.equal(resolvePressureTokens(200_000, 48_000, { PI_LIVE_COMPACT_PRESSURE: "120000" }), 120_000);
 
-  // Below pressure: guards active user span (1); at/above pressure: relaxes (0).
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 60_000, contextWindow: 200_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 169_999, contextWindow: 200_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 170_000, contextWindow: 200_000, startTokens: 48_000 }), 0);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 500_000, contextWindow: 1_000_000, startTokens: 48_000 }), 1);
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 850_000, contextWindow: 1_000_000, startTokens: 48_000 }), 0);
-  // Small 32k window relaxes immediately at start line (8k).
-  assert.equal(resolveGuardUserSpans({}, { totalTokens: 8_000, contextWindow: 32_000, startTokens: 8_000 }), 0);
+  const guard = (totalTokens, usableWindow, brakingMargin = 12000) =>
+    resolveGuardUserSpans({}, { totalTokens, usableWindow, brakingMargin });
+  assert.equal(guard(149_999, 200_000), 2);
+  assert.equal(guard(150_000, 200_000), 1);
+  assert.equal(guard(187_999, 200_000), 1);
+  assert.equal(guard(188_000, 200_000), 0);
+  assert.equal(guard(500_000, 1_000_000), 2);
+  assert.equal(guard(850_000, 1_000_000), 1);
+  assert.equal(guard(20_800, 32_000, 11_200), 0);
   // Explicit env setting always wins; blank string keeps adaptive default.
   assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "0" }, { totalTokens: 60_000, contextWindow: 1_000_000 }), 0);
   assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "2" }, { totalTokens: 900_000, contextWindow: 1_000_000 }), 2);
-  assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "" }, { totalTokens: 60_000, contextWindow: 1_000_000 }), 1);
+  assert.equal(resolveGuardUserSpans({ PI_LIVE_COMPACT_GUARD_USER_SPANS: "" }, { totalTokens: 60_000, contextWindow: 1_000_000 }), 2);
 
   const text = "x".repeat(8000);
   const singleTask = indexed([user("active"), ...[1, 2, 3, 4].map((n) => round(`s${n}`, "read", text))]);
   assert.deepEqual(selectCuts(singleTask, { totalTokens: 100_000, contextWindow: 1_000_000, bigGate: Infinity }), []);
-  assert.deepEqual(selectCuts(singleTask, { totalTokens: 850_000, contextWindow: 1_000_000, bigGate: Infinity }).map((c) => c.targetId), ["s1"]);
-  assert.deepEqual(selectCuts(singleTask, { totalTokens: 169_999, contextWindow: 200_000 }), []);
-  assert.deepEqual(selectCuts(singleTask, { totalTokens: 170_000, contextWindow: 200_000 }).map((c) => c.targetId), ["s1"]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 988_000, contextWindow: 1_000_000, brakingMargin: 12000 }).map((c) => c.targetId), ["s1"]);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 187_999, contextWindow: 200_000, brakingMargin: 12000 }), []);
+  assert.deepEqual(selectCuts(singleTask, { totalTokens: 188_000, contextWindow: 200_000, brakingMargin: 12000 }).map((c) => c.targetId), ["s1"]);
 
   const twoTasks = indexed([
     user("done"), ...[1, 2, 3, 4].map((n) => round(`d${n}`, "read", text)),
     user("now"), ...[1, 2, 3, 4].map((n) => round(`n${n}`, "read", text)),
   ]);
-  // Guarded mode flushes the entire completed prior user span in one batch (no lag-2 leftovers).
-  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2", "d3", "d4"]);
+  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }), []);
+  // With one guarded span, its four rounds cover the entire default retention budget.
+  assert.deepEqual(selectCuts(twoTasks, { totalTokens: 800_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2", "d3", "d4"]);
   // Explicit PI_LIVE_COMPACT_KEEP_ROUNDS still applies inside closed spans.
   const prevKeep = process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
   process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = "2";
   try {
-    assert.deepEqual(selectCuts(twoTasks, { totalTokens: 100_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2"]);
+    assert.deepEqual(selectCuts(twoTasks, { totalTokens: 800_000, contextWindow: 1_000_000 }).map((c) => c.targetId), ["d1", "d2"]);
   } finally {
     if (prevKeep === undefined) delete process.env.PI_LIVE_COMPACT_KEEP_ROUNDS;
     else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = prevKeep;
@@ -408,7 +410,7 @@ test("L2 guards active work across verified working anchors and closes it for re
   const content = [{ type: "text", text: "[Working Anchor] status" }];
   const anchor = { role: "user", source, content };
   const check = message => selectCuts(indexed([user("request"), round("active", "bash", "x".repeat(8000)),
-    { sourceId: "note", message }]), { totalTokens: 80000, guardUserSpans: 1 }).map(c => c.targetId);
+    { sourceId: "note", message }]), { totalTokens: 80000, guardUserSpans: 1, settings: cutSettings({ PI_LIVE_COMPACT_KEEP_ROUNDS: "0" }) }).map(c => c.targetId);
   assert.deepEqual(check(anchor), []);
   assert.deepEqual(check({ ...anchor, content: content[0].text }), []);
   for (const untrusted of [{ ...anchor, source: undefined }, { ...anchor, source: { ...source, kind: "plugin:other" } },
