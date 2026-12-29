@@ -111,7 +111,7 @@ export function computeBashIngressThreshold(
 export function safeFoldGroups(groups, eligible) {
   const protectedSources = new Set(), seen = new Set(), candidates = [];
   for (const group of groups) {
-    const allowed = group.complete && !group.maintenance && group.kind !== "user" &&
+    const allowed = group.complete && !group.maintenance && (group.kind === "work" || group.kind === "summary") &&
       group.archivable !== false && eligible(group);
     if (allowed) candidates.push(group);
     for (const id of group.ids ?? [group.id]) {
@@ -123,13 +123,8 @@ export function safeFoldGroups(groups, eligible) {
 }
 
 export function inventoryContext(nodes) {
-  let activeUserIdx = -1;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (nodes[i].kind === "user") {
-      activeUserIdx = i;
-      break;
-    }
-  }
+  // groupsOf classifies only genuine requests as user nodes. Anchors stay in the suffix cost.
+  const activeUserIdx = nodes.findLastIndex(n => n.kind === "user");
 
   const completedNodes = [];
   const activeWorkNodes = [];

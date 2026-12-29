@@ -4,15 +4,39 @@ import { basename } from "node:path";
 import { failedCalls, readTargets } from "./penro-read-targets.js";
 import { compactionRoom, reserveTokens } from "./pi-compaction.js";
 import { resolvePreset } from "./penro-presets.js";
-import { verifyFold } from "./shadow.mjs";
+import { sha256, verifyFold } from "./shadow.mjs";
 import { inventoryContext, PolicyController, resolveModelConservatism, resolvePriceRates, resolvePricingCliff } from "./penro-policy.js";
-import { archivePlans, foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
-import { estimateTokens, textOf } from "./plan.mjs";
+import { archivePlans, foldDrafts, foldMessageTokens, groupFingerprint, groupsOf, makeGrant, planFold, planUrgentWork, prefixKey, soloCall } from "./penro-fold.js";
+import { estimateTokens, lastUserIndex, resolvePressureTokens, resolveStartTokens, textOf } from "./plan.mjs";
 
 export const PAUSED = "Stage fold paused after repeated rejections. Do not retry fold. Continue the task normally.";
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
 const MIN_URGENT_RELIEF = 256;
+const STALL_STEPS = 32;
+const BACKOFF_STEPS = 32;
+const MAX_FAILED_RANGES = 32;
+
+// The live prefix includes each new maintenance exchange. Key a failure to
+// the actual work and capacity instead, independent of that growing suffix.
+function rangeKey(budget, fingerprints) {
+  return sha256(JSON.stringify([budget, fingerprints]));
+}
+
+function attemptedRange({ budget, spans }, ids) {
+  return { first: ids[0], count: ids.length, key: rangeKey(budget, ids.map(id => spans.get(id))) };
+}
+
+// The next projection may already have a new tail. Match both original
+// sources and require a single, complete maintenance pair with the same call.
+function projectedExchangeTokens(items, { exchangeIds, callId }) {
+  const pair = items.filter(item => exchangeIds.includes(item.sourceId));
+  if (pair.length !== 2 || pair.some((item, i) => item.sourceId !== exchangeIds[i])) return;
+  const [group] = groupsOf(pair);
+  if (!group.complete || !group.maintenance || group.ids.length !== 2 ||
+      group.messages[1].toolCallId !== callId || group.messages[1].isError) return;
+  return group.tokens;
+}
 
 // Capture only immutable identifiers and restrictions. The live grant is
 // revoked at turn_end, before any pending projection edits are applied.
@@ -22,10 +46,11 @@ function followUpScope({ user, revisionOnly, bypass, spans, blocks }) {
 
 export class PenroSessionController {
   steps = 0;
+  failedRanges = new Map();
   pending = new Map();
   resolved = new Map();
   recalledThisTurn = new Set();
-  receipts = new Set();
+  receipts = new Map();
   stats = { peak: 0, saved: 0, input: 0, cached: 0, cuts: 0, folds: 0, native: 0, offloads: 0, miss: 0, reread: 0 };
   lastRead = new Map();
   latest = 0;
@@ -39,14 +64,14 @@ export class PenroSessionController {
   setPreset(value) {
     const preset = resolvePreset(value);
     if (preset === this.settings.preset) return;
+    // The preset is part of the budget key. Keep the session step clock
+    // running so switching back cannot erase or extend a failed range.
+    this.cancelPendingEdits();
     this.settings.preset = preset;
-    this.invalidate();
-    this.policy = this.proposed = undefined;
-    this.steps = 0;
+    this.policy = undefined;
     this.resetRejections();
     this.pending.clear();
     this.resolved.clear();
-    this.receipts.clear();
     this.lastRead.clear();
     this.recalledThisTurn.clear();
   }
@@ -60,7 +85,10 @@ export class PenroSessionController {
     const reserve = reserveTokens(ctx.model, piSettings);
     this.reserve = reserve;
     const route = JSON.stringify([provider, api, id, window, reserve]);
-    if (route !== this.route) this.invalidate();
+    if (route !== this.route) {
+      this.invalidate();
+      this.resetProgress();
+    }
     this.route = route;
     if (Number.isSafeInteger(usage?.tokens) && usage.tokens >= 0) this.latest = usage.tokens;
     this.stats.peak = Math.max(this.stats.peak, this.latest);
@@ -78,14 +106,24 @@ export class PenroSessionController {
     return this;
   }
 
-  invalidate() {
+  invalidate(reason) {
+    this.invalidateProjection(reason);
     this.followUp = this.lastRequest = undefined;
-    this.invalidateProjection();
+  }
+
+  cancelPendingEdits() {
+    this.invalidate();
+    if (this.proposed?.plans) this.backoff(this.proposed.plans.map(p => p.range), "stale_boundary");
+    this.proposed = undefined;
+    this.receipts.clear();
   }
 
   // An L2 edit revokes the current projection, but the next request must
   // still be restricted to the fingerprints of the original invitation.
-  invalidateProjection() {
+  invalidateProjection(reason = "stale_boundary") {
+    // A queued intent already owns durable archives. Only a successful
+    // handoff to reconciliation may release it without charging the range.
+    if (this.intent) this.backoff(this.intent.plans.map(p => p.range), reason);
     this.grant = this.intent = undefined;
     this.noticeDelivered = false;
   }
@@ -95,7 +133,27 @@ export class PenroSessionController {
     this.ignoreStreak = this.noticeCooldown = this.urgentCooldown = 0;
   }
 
+  resetProgress() {
+    this.idleTurns = 0;
+    this.stallNotified = false;
+  }
+
+  underPressure(usage) {
+    const window = usage?.contextWindow;
+    return Number.isFinite(usage?.tokens) && usage.tokens >= resolvePressureTokens(window, resolveStartTokens(window));
+  }
+
+  trackProgress(usage, hadNotice) {
+    if (hadNotice || !this.underPressure(usage)) this.resetProgress();
+    else this.idleTurns = Math.min(STALL_STEPS, this.idleTurns + 1);
+  }
+
+  stalled() {
+    return this.idleTurns === STALL_STEPS;
+  }
+
   resetRejections() {
+    this.resetProgress();
     this.resetIgnores();
     this.postFoldUntil = 0;
     this.exchangeTokens = 0;
@@ -123,6 +181,7 @@ export class PenroSessionController {
   }
 
   onUserTurn() {
+    this.userSource = undefined;
     this.prepared = undefined;
     this.invalidate();
     this.resetIgnores();
@@ -139,10 +198,10 @@ export class PenroSessionController {
 
   onNativeCompacted() {
     this.prepared = undefined;
+    this.userSource = undefined;
     this.stats.native++;
-    this.receipts.clear();
-    this.invalidate();
-    this.proposed = undefined;
+    this.failedRanges.clear();
+    this.cancelPendingEdits();
     this.latest = 0;
     this.resetRejections();
     this.policy?.resetStepBaseline();
@@ -269,8 +328,43 @@ export class PenroSessionController {
     }
   }
 
+  backoff(ranges, reason) {
+    if (!ranges?.length) return;
+    for (const { key, first, count } of ranges) {
+      this.failedRanges.delete(key);
+      this.failedRanges.set(key, { first, count, until: this.steps + BACKOFF_STEPS });
+      if (this.failedRanges.size > MAX_FAILED_RANGES) this.failedRanges.delete(this.failedRanges.keys().next().value);
+    }
+    this.log({ event: "fold_backoff", reason, ranges: ranges.length, until: this.steps + BACKOFF_STEPS });
+  }
+
+  blockedIds(groups, budget) {
+    const blocked = new Set();
+    // Check the projection before choosing the best offer. Otherwise removing
+    // one failed block can bring another, previously hidden one back into view.
+    const work = groups.filter(g => g.kind !== "anchor");
+    for (const [key, { first, count, until }] of this.failedRanges) {
+      if (this.steps >= until) {
+        this.failedRanges.delete(key);
+        continue;
+      }
+      const at = work.findIndex(g => g.id === first);
+      if (at < 0 || at + count > work.length) continue;
+      const range = work.slice(at, at + count);
+      if (rangeKey(budget, range.map(groupFingerprint)) === key) {
+        for (const g of range) blocked.add(g.id);
+      }
+    }
+    return blocked;
+  }
+
   // A later extension can replace our drafts. Charge only edits Pi actually projected.
   reconcile(items) {
+    // A streamed steer can enter the projection without before_agent_start.
+    // The first projection after a regular start only establishes the baseline.
+    const user = items[lastUserIndex(items)]?.sourceId;
+    if (user && this.userSource !== undefined && user !== this.userSource) this.onUserTurn();
+    this.userSource = user ?? null;
     const proposed = this.proposed;
     if (!proposed) return;
     this.proposed = undefined;
@@ -284,40 +378,61 @@ export class PenroSessionController {
       }
       const applied = proposed.cuts.filter(cut => confirmed.has(cut.targetId));
       if (applied.length) this.onLocalPrune(applied, items);
+      else if (proposed.turnUsage) this.trackProgress(proposed.turnUsage);
       return;
     }
-    const visible = new Map(items.map(item => [item.sourceId, textOf(item.message.content)]));
-    let appliedCount = 0, saved = 0;
+    const visible = new Map(items.map(item => [item.sourceId, item.message]));
+    const applied = [], missed = [];
     for (const plan of proposed.plans) {
       const [first, ...rest] = plan.ids;
-      if (plan.summary === null ? visible.has(first) : visible.get(first) !== plan.summary) continue;
-      if (rest.some(id => visible.has(id))) continue;
-      const observation = plan.observation;
-      this.policy.onSurfaceDelta(observation.summaryTokens - observation.removedTokens);
-      this.resetRejections();
-      this.postFoldUntil = this.steps + POST_FOLD_GAP;
-      this.exchangeTokens = proposed.exchangeTokens ?? 0;
-      if (plan.correction) {
-        this.log({ event: "correction", target: plan.target });
+      const checkpoint = visible.get(first);
+      if ((plan.summary === null ? visible.has(first) : textOf(checkpoint?.content) !== plan.summary) ||
+          rest.some(id => visible.has(id))) {
+        if (plan.range) missed.push(plan.range);
         continue;
       }
-      appliedCount++;
+      applied.push(plan);
+      const { observation } = plan;
+      // Matching text confirms the edit, but later handlers can add non-text blocks.
+      observation.summaryTokens = checkpoint ? foldMessageTokens(checkpoint) : 0;
+      this.policy.onSurfaceDelta(observation.summaryTokens - observation.removedTokens);
+    }
+    this.backoff(missed, "edit_not_applied");
+    if (!applied.length) return;
+
+    // A correction replaces the exchange itself, leaving no receipt to price.
+    const correction = applied[0].correction;
+    const exchange = correction ? 0 : projectedExchangeTokens(items, proposed);
+    const gross = applied.reduce((sum, { observation }) =>
+      sum + observation.removedTokens - observation.summaryTokens, 0);
+    if (exchange === undefined || (!correction && gross - exchange < proposed.minimumSaving)) {
+      this.backoff(applied.map(p => p.range), exchange === undefined ? "stale_boundary" : "exchange_cost");
+      return;
+    }
+    this.resetRejections();
+    this.postFoldUntil = this.steps + POST_FOLD_GAP;
+    this.exchangeTokens = exchange;
+    if (correction) {
+      this.log({ event: "correction", target: applied[0].target });
+      return;
+    }
+    for (const plan of applied) {
+      const { observation } = plan;
       this.stats.folds++;
-      saved += observation.removedTokens - observation.summaryTokens;
       this.policy.onCompacted(observation);
       this.log({ event: "stage_fold", target: plan.target, ...observation });
     }
-    this.stats.saved += Math.max(0, saved);
-    if (saved > (proposed.exchangeTokens ?? 0) && appliedCount === proposed.plans.length) {
-      this.receipts.clear();
-      this.receipts.add(proposed.callId);
+    this.stats.saved += gross - exchange;
+    if (applied.length === proposed.plans.length) {
+      this.receipts.set(proposed.exchangeIds[0], proposed.callId);
     }
   }
 
   onLocalPrune(cuts, items) {
+    this.resetProgress();
     this.invalidateProjection();
     const inv = inventoryContext(groupsOf(items));
-    const latestUser = items.findLastIndex(item => item.message.role === "user");
+    const latestUser = lastUserIndex(items);
     const savings = { active: 0, done: 0 };
     for (const cut of cuts) {
       const index = items.findIndex(item => item.sourceId === cut.targetId);
@@ -374,58 +489,82 @@ export class PenroSessionController {
     }
     this.reviewSummary = false;
     if (!follow && !decision.shouldNotify) return;
-    const grant = makeGrant(groups, decision, this.tier, prior, this.log, this.policy.est);
+    const budget = [this.route, this.settings.preset];
+    let scope = decision;
+    if (this.failedRanges.size) {
+      const blocked = this.blockedIds(groups, budget);
+      scope = { ...decision, authorizedIds: decision.authorizedIds.filter(id => !blocked.has(id)) };
+    }
+    const grant = makeGrant(groups, scope, this.tier, prior, this.log, this.policy.est);
     if (!grant) return;
     // Only a meaningful reduction in the *visible* ranges may interrupt
     // post-fold pacing. Budget for both a checkpoint and the next exchange.
     const bypass = this.steps < this.postFoldUntil && (decision.urgent || prior?.bypass);
     if (bypass && grant.relief < minimumRelief) return;
-    this.grant = { ...grant, key, bypass, retry: follow?.kind === "retry" };
+    this.grant = { ...grant, key, budget, bypass, retry: follow?.kind === "retry" };
     this.noticeDelivered = follow?.kind !== "search";
     if (this.noticeDelivered) {
+      this.resetProgress();
       this.policy.onNoticeDelivered(decision);
       return grant.notice;
     }
   }
 
   queue(callId, changes, items, state) {
+    // A new fold attempt supersedes the previous receipt even if it fails.
+    this.receipts.clear();
     if (this.foldPaused()) throw Error(PAUSED);
     const groups = groupsOf(items);
     try {
       const active = soloCall(groups, callId);
       if (this.intent || !this.grant || this.grant.key !== prefixKey(groups.slice(0, -1))) throw Error("No current fold notice");
+      const { bypass } = this.grant;
       const plans = planFold(groups, this.grant, changes);
+      for (const plan of plans) plan.range = attemptedRange(this.grant, plan.groupIds);
       const receipt = { queued: plans.map(plan => plan.target), boundary: "turn_end" };
       // Corrections append a fact while keeping the original checkpoint.
       const saved = plans.reduce((n, p) => n + (p.correction ? 0 : p.observation.removedTokens)
         - p.observation.summaryTokens, 0);
-      const exchangeBudget = this.grant.bypass ? saved - MIN_URGENT_RELIEF : Infinity;
-      if (active.tokens + estimateTokens(JSON.stringify(receipt)) > exchangeBudget) {
+      // Explicit experimental revisions may grow a checkpoint. They cannot
+      // waive the urgent bypass minimum or subsidize an ordinary fold.
+      const revision = !bypass && plans.every(p => p.correction || p.override);
+      const minimumSaving = bypass ? MIN_URGENT_RELIEF : 1;
+      const exchangeBudget = revision ? undefined : saved - minimumSaving;
+      if (!revision && active.tokens + estimateTokens(JSON.stringify(receipt)) > exchangeBudget) {
+        this.backoff(plans.map(p => p.range), "exchange_cost");
         throw Error("Insufficient net saving after maintenance exchange");
       }
       archivePlans(plans, state);
-      this.intent = { callId, active: active.id, plans, key: this.grant.key, exchangeBudget };
+      this.intent = { callId, active: active.id, plans, key: this.grant.key, exchangeBudget, minimumSaving };
       this.grant = undefined;
       return receipt;
     } catch (error) {
+      if (error.unprofitable) this.backoff([attemptedRange(this.grant, error.unprofitable)], "summary_cost");
       this.rejectAttempt(error.message, error.message !== "Fold must be called alone" && groups.at(-1)?.id);
       throw error;
     }
   }
 
   commit(event, items, state) {
-    const intent = this.intent;
-    this.invalidate();
+    try {
+      return this.commitIntent(this.intent, event, items, state);
+    } finally {
+      this.invalidate();
+    }
+  }
+
+  commitIntent(intent, event, items, state) {
     const groups = groupsOf(items);
     const active = soloCall(groups, intent.callId, true);
     if (intent.active !== active.id || event.messageEntryId !== active.ids[0] ||
         event.toolResultEntryIds.length !== 1 || event.toolResultEntryIds[0] !== active.ids[1] ||
         event.outcome !== "completed" || intent.key !== prefixKey(groups.slice(0, -1)) ||
-        event.entries.some(e => e.type === "compaction" || intent.plans.some(p => p.ids.includes(e.targetId)))) {
+        event.entries.some(e => e.type === "compaction" || e.type === "custom_message" || intent.plans.some(p => p.ids.includes(e.targetId)))) {
       throw Error("Stale stage boundary");
     }
     // Another extension may have expanded the tool result after queue().
-    if (active.tokens > intent.exchangeBudget) {
+    if (intent.exchangeBudget !== undefined && active.tokens > intent.exchangeBudget) {
+      this.invalidate("exchange_cost");
       this.reject("Insufficient net saving after maintenance exchange");
       return;
     }
@@ -456,8 +595,9 @@ export class PenroSessionController {
         observation.compactionOutputTokens = Math.max(1, Math.round(output * observation.summaryTokens / total));
       }
     }
-    const drafts = foldDrafts(intent.plans, groups);
-    this.proposed = { plans: intent.plans, callId: intent.callId, exchangeTokens: active.tokens };
-    return { entries: [...event.entries, ...drafts] };
+    const entries = [...event.entries, ...foldDrafts(intent.plans, groups)];
+    this.proposed = { plans: intent.plans, callId: intent.callId, exchangeIds: active.ids, minimumSaving: intent.minimumSaving };
+    this.intent = undefined;
+    return { entries };
   }
 }

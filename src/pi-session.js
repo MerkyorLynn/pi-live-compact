@@ -11,7 +11,7 @@ export function previousSession(path) {
     const buffer = Buffer.alloc(65536);
     const first = buffer.toString("utf8", 0, readSync(fd, buffer)).split("\n", 1)[0];
     const header = JSON.parse(first);
-    if (header.type === "session" && typeof header.id === "string") return header.id;
+    if (header.type === "session" && typeof header.id === "string" && header.id.trim()) return header.id;
   } catch { /* A missing parent has no effect on the child's own history. */ }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -22,8 +22,8 @@ export function forkInfo(manager, event) {
   const header = manager?.getHeader?.();
   const forked = Boolean(header?.parentSession || header?.previousSession || event?.reason === "fork");
   if (!forked) return { forked: false };
-  const source = header?.parentSession ?? header?.previousSession ?? event?.previousSessionFile ?? event?.previousSession;
-  const parent = previousSession(source);
-  // Refuse ambiguous writes if a malformed fork reuses the parent's ID.
-  return { forked, isolated: !!sessionIdOf(manager) && sessionIdOf(manager) !== parent };
+  const sources = new Set([header?.parentSession, header?.previousSession, event?.previousSessionFile, event?.previousSession]);
+  const id = sessionIdOf(manager);
+  // Any readable parent with a reused ID makes both reads and writes unsafe.
+  return { forked, isolated: !!id && ![...sources].some(path => previousSession(path) === id) };
 }

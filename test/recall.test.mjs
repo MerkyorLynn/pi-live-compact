@@ -69,7 +69,11 @@ test("recall reads v2 and skips a raw output larger than 8 MiB", () => {
   const key = sha256("one\0" + name).slice(0, 32);
   writeFileSync(join(base, `${key}.json`), JSON.stringify({ targetId: name, toolCallId: name, text: "older content", sha256: sha256("older content") }));
   assert.equal(recallShadow({ toolCallId: name }, "one", dir).text, "older content");
-  save(dir, "one", "big", "x".repeat(8 * 1024 * 1024 + 1));
+  const oversized = "x".repeat(8 * 1024 * 1024 + 1);
+  assert.equal(save(dir, "one", "big", oversized).status, "full");
+  // Recreate an oversized v3 record left by an older writer.
+  const prior = save(dir, "one", "big", "short");
+  writeFileSync(prior.path, oversized);
   const result = recallShadow({ pattern: "older" }, "one", dir);
   assert.deepEqual(result.hits.map((hit) => hit.toolCallId), [name]);
   assert.equal(result.skipped, 1);
@@ -132,4 +136,28 @@ test("pattern search returns bounded 1-based matchLines, surrogate-safe previews
   const truncated = recallShadow({ pattern: "absent" }, "budget", dir, { maxScanBytes: 3000 });
   assert.equal(truncated.scanTruncated, true);
   assert.ok(truncated.scannedBytes >= 3000 && truncated.scannedBytes < 8192);
+});
+
+test("later folded fragments retain logical columns and line-limited previews", () => {
+  const dir = root();
+  const key = "fold:abc";
+  const prefix = "😀".repeat(250) + "z".repeat(999);
+  const body = prefix + "needle" + "b".repeat(1600);
+  const text = JSON.stringify([{ role: "assistant", content: [{ type: "text", text: body }] }]);
+  assert.equal(rememberOriginal({ targetId: key, toolCallId: key, archiveKind: "fold", text }, "s", dir).status, "stored");
+  const found = recallShadow({ toolCallId: key, query: "needle" }, "s", dir).hits[0];
+  assert.deepEqual([found.line, found.endLine, found.matchColumn], [4, 5, prefix.length]);
+  const limited = recallShadow({ toolCallId: key + "#L5", query: "eedle" }, "s", dir).hits[0];
+  assert.equal(limited.matchColumn, prefix.length + 1);
+  assert.ok(limited.text.startsWith("eedle"));
+  assert.deepEqual(recallShadow({ toolCallId: key + "#L4", query: "needle" }, "s", dir).hits, []);
+});
+
+test("a Unicode regex reports further matches after a surrogate pair", () => {
+  const dir = root();
+  save(dir, "s", "call", "abc😀😀");
+  const hit = recallShadow({ pattern: "/😀/u" }, "s", dir).hits[0].matchLines[0];
+  assert.equal(hit.more, true);
+  assert.equal(hit.matchColumn, 3);
+  assert.ok(hit.preview.isWellFormed());
 });

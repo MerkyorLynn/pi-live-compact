@@ -4,7 +4,7 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-[中文](README.md) · v0.3.5
+[中文](README.md) · v0.3.6
 
 Pi Live Compact archives long tool results, trims finished tasks, and invites the model to summarize earlier work when the expected savings justify a rewrite. Pi keeps the original session history and handles native compaction near the context limit.
 
@@ -41,6 +41,12 @@ PI_LIVE_COMPACT_STATUS=0 pi
 | `/live-compact enable` | Resume the configured layers unless still frozen. Global defaults stay unchanged. |
 
 Persisted sessions remember explicit status bar and panel choices alongside the preset, enablement and freeze state in the private shadow directory. In-memory sessions keep these choices until the session ends. Forks have independent settings and archives.
+
+## Changes in v0.3.6
+
+L2 keeps results larger than 8 MiB intact. Normal L3 folds must still save tokens after counting the final projected call and result. If a fold is dropped, invalidated or fails to save tokens, the same work and budget enter a 32-step backoff. A new user message during streaming clears the per-turn pause, subject to the remaining cooldown. After 32 consecutive high-pressure turns without a confirmed L2 cut, a confirmed L3 fold or a fresh L3 invitation, the UI warns once and suggests `/compact`.
+
+Search reports the zero-based UTF-16 `matchColumn` on the logical line. For wrapped transcripts, `line` and optional `endLine` identify the physical lines to read. A hit with `more: true` has another match on the same line. See the [changelog](CHANGELOG.md) for compatibility fixes.
 
 ## Replay and archive feedback
 

@@ -6,7 +6,7 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-**v0.3.5 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
+**v0.3.6 · Live Compact × Penro Loop v1.2.0（Tier 1 原生扩展）**。在 Pi 宿主原生 `context_edit` 历史投影与精确 `usage` 回调上运行三层上下文引擎：默认在工具结果入库前归档长文本（L1），在回合结束时裁剪已完成任务（L2），并在预计缓存节省覆盖重写成本时邀请模型折叠阶段（L3）。扩展不自行调用模型；模型接受折叠邀请会消耗正常的输出和后续请求额度，Pi 的原生窗口压缩继续作为兜底。
 
 ## v0.3.4 论文 §4.2 原生 1M 全量实测（DeepSeek-V4.1-Flash · 306/306 完赛）
 
@@ -161,11 +161,17 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **STEP‑
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.5` | 三种预设、会话开关与冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
+| **Pi Live Compact**（本仓库） | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.6` | 三种预设、会话开关与冻结、Billion 与 Penro 让权 | `pi install npm:pi-live-compact` | [0.1.8 历史成绩](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md) 40/60，Rubric 1,126/1,173 |
 | **[dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)** | **DSH** | `v1.3.3` | Penro Loop v1.2.0 三层融合、Web 底部遥测胶囊、会话开关与冻结 | `dsh plugin add dsh-live-compact` | [1.1.17 历史成绩](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md) 49/60，Rubric 1,154/1,173 |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 
+
+## v0.3.6 更新
+
+L2 保留超过 8 MiB 的原文。普通 L3 折叠扣除最终投影中的维护调用和结果后必须仍有净节省。编辑未生效、提交边界失效或折叠没有净节省时，同一范围在内容与预算不变的情况下退避 32 步。运行中收到新的用户指令可解除本轮暂停，剩余冷却时间仍然有效。高压下连续 32 轮没有生效的 L2 剪裁、L3 折叠或新的 L3 邀请时，界面会提示一次可运行 `/compact`。
+
+搜索结果的 `matchColumn` 按逻辑行内的 UTF-16 代码单元从 0 计数。`line` 和可选的 `endLine` 指向折叠记录中可直接读取的物理行。`more: true` 表示同一行还有匹配。其他兼容性修复见[更新日志](CHANGELOG.md)。
 
 ## Billion Context 兼容
 

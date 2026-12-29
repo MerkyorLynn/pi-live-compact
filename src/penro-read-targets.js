@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted to Pi messages and Shadow.
 import { basename, posix } from 'node:path';
-const toPosix = (p) => p.replaceAll('\\', '/');
+const toPosix = (p) => p.replaceAll('\\', '/').replace(/^@?[a-z]:\//, drive => drive.toUpperCase());
 
 export function failedCalls(messages) {
   const failed = new Set();
@@ -21,7 +21,8 @@ const nonReadTools = new Set([
   'write', 'write_file', 'edit', 'edit_file', 'replace_file', 'delete', 'delete_file',
   'remove', 'rm', 'mv', 'move', 'mkdir',
 ]);
-const shells = new Set(['bash', 'sh', 'shell', 'zsh', 'exec', 'exec_command', 'run_command']);
+const powerShells = new Set(['powershell', 'pwsh']);
+const shells = new Set([...powerShells, 'bash', 'sh', 'shell', 'zsh', 'exec', 'exec_command', 'run_command']);
 const nonReadCommands = new Set([
   ':', 'echo', 'printf', 'tee', 'ls', 'll', 'la', 'dir', 'rm', 'rmdir', 'mv', 'cp', 'touch', 'stat',
   'mkdir', 'chmod', 'chown', 'ln', 'test', '[', '[[', 'true', 'false', 'cd', 'pwd', 'export',
@@ -104,13 +105,30 @@ function heredoc(command, start, delimiter, stripTabs) {
 }
 
 // Tokenize literal commands only. Quoted operators stay in their word. Never evaluate shell input.
-function shellInputs(command) {
+function powerShellInputs([command, ...args]) {
+  if (!/^(?:Get-Content|gc|cat)$/i.test(command)) return [];
+  const paths = [];
+  for (let i = 0; i < args.length; i++) {
+    let arg = args[i];
+    if (/^-(?:Path|LiteralPath)$/i.test(arg)) arg = args[++i];
+    else if (/^-(?:Raw|Force|Wait|AsByteStream)$/i.test(arg)) continue;
+    else if (/^-(?:Encoding|TotalCount|First|Head|Last|Tail|ReadCount|Delimiter|Filter|Include|Exclude|ErrorAction)$/i.test(arg)) {
+      i++;
+      continue;
+    } else if (arg.startsWith('-')) return [];
+    if (arg && !/[*?]/.test(arg)) paths.push(arg);
+  }
+  return paths;
+}
+
+function shellInputs(command, powershell) {
   const files = [];
   let args = [];
   let redirected;
   let heredocEnd = -1;
   let word;
   let quotedWord = false;
+  let dynamic = false;
   let quote = '';
   let redirect = '';
   let i = 0;
@@ -123,11 +141,14 @@ function shellInputs(command) {
         heredocEnd = doc.end;
       }
     }
-    if (word !== undefined && !redirect) args.push(word);
+    // Keep dynamic operands in their argument slot so option values cannot
+    // shift into path positions. Single-quoted PowerShell text is literal.
+    if (word !== undefined && !redirect) args.push(dynamic ? '' : word);
     if (word !== undefined && redirect === '<') redirected = word;
     if (word !== undefined) redirect = '';
     word = undefined;
     quotedWord = false;
+    dynamic = false;
   };
   let skip = false;
   let success;
@@ -139,8 +160,8 @@ function shellInputs(command) {
     }
     if (redirected) args.push('--', redirected);
     if (!skip) {
-      const resolved = commandArgs(args);
-      files.push(...inputs(resolved));
+      const resolved = powershell ? args : commandArgs(args);
+      files.push(...(powershell ? powerShellInputs(resolved) : inputs(resolved)));
       success = resolved[0] === 'false' ? false : ['true', ':', 'echo'].includes(resolved[0]) ? true : undefined;
     }
     skip = (operator === '&&' && success === false) || (operator === '||' && success === true);
@@ -150,7 +171,8 @@ function shellInputs(command) {
   };
   for (; i <= command.length; i++) {
     const c = command[i] ?? '\n';
-    if (c === '\\' && quote !== "'") {
+    if (powershell && quote !== "'" && (c === '$' || c === '`')) dynamic = true;
+    if (!powershell && c === '\\' && quote !== "'") {
       const next = command[i + 1];
       // Double quotes only escape shell-special characters. Unquoted words preserve `\` as a
       // Windows path separator before ordinary path characters (drive-letter, relative, rooted,
@@ -173,7 +195,10 @@ function shellInputs(command) {
         word = (word ?? '') + command[i];
       }
     } else if (quote) {
-      if (c === quote) quote = '';
+      if (powershell && quote === "'" && c === "'" && command[i + 1] === "'") {
+        word += "'";
+        i++;
+      } else if (c === quote) quote = '';
       else word = (word ?? '') + c;
     } else if (c === '"' || c === "'") {
       quote = c;
@@ -229,7 +254,7 @@ export function readTargets(tool, raw, root, files) {
   if (shells.has(tool)) {
     const command = args.command ?? args.cmd;
     if (typeof command !== 'string') return [];
-    paths.push(...shellInputs(command));
+    paths.push(...shellInputs(command, powerShells.has(tool)));
   } else {
     // Custom tools may nest paths or use their own argument names.
     for (const [key, value] of Object.entries(args)) {

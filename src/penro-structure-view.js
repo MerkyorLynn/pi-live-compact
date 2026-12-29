@@ -141,39 +141,50 @@ function render(content) {
       .join('\n');
   return pretty(content);
 }
-export function readable(content) {
-  return render(content)
-    .split('\n')
-    .map((line) => {
-      if (
-        Buffer.byteLength(line) < 3000 &&
-        tokens(line + '\n') <= 2048 &&
-        !/^@@ (?:r|x)\d+ revision=/.test(line) &&
-        !line.startsWith('@@continued ')
-      )
-        return line;
-      const parts = [];
-      let part = '';
-      for (const char of line) {
-        part += char;
-        if (Buffer.byteLength(part) >= 1000) {
-          parts.push(part);
-          part = '';
-        }
-      }
-      if (part) parts.push(part);
-      for (let i = 0; i < parts.length; i++) {
-        if (tokens(JSON.stringify(parts[i]) + '\n') <= 2048) continue;
-        const chars = Array.from(parts[i]);
-        if (chars.length === 1) throw Error('Token estimator exceeds archive line budget');
-        const mid = Math.floor(chars.length / 2);
-        parts.splice(i, 1, chars.slice(0, mid).join(''), chars.slice(mid).join(''));
-        i--;
-      }
-      return `@@continued ${parts.length}\n` + parts.map((value) => JSON.stringify(value)).join('\n');
-    })
-    .join('\n');
+function wrapLine(line) {
+  if (
+    (line.length < 1000 || (Buffer.byteLength(line) < 3000 && tokens(line + '\n') <= 2048)) &&
+    !/^@@ (?:r|x)\d+ revision=/.test(line) &&
+    !line.startsWith('@@continued ')
+  )
+    return;
+  const parts = [];
+  let part = '';
+  for (const char of line) {
+    part += char;
+    if (Buffer.byteLength(part) >= 1000) {
+      parts.push(part);
+      part = '';
+    }
+  }
+  if (part) parts.push(part);
+  for (let i = 0; i < parts.length; i++) {
+    if (tokens(JSON.stringify(parts[i]) + '\n') <= 2048) continue;
+    const chars = Array.from(parts[i]);
+    if (chars.length === 1) throw Error('Token estimator exceeds archive line budget');
+    const mid = Math.floor(chars.length / 2);
+    parts.splice(i, 1, chars.slice(0, mid).join(''), chars.slice(mid).join(''));
+    i--;
+  }
+  return parts;
 }
+
+// Keep the logical text and the unescaped UTF-16 lengths of its fragments
+// together. A literal "@@continued" in the input is itself escaped.
+export function forEachReadableRow(content, visit) {
+  for (const text of render(content).split("\n")) {
+    const parts = wrapLine(text);
+    if (!parts) visit(text);
+    else visit(text, parts, ["@@continued " + parts.length, ...parts.map(part => JSON.stringify(part))]);
+  }
+}
+
+export function readable(content) {
+  const output = [];
+  forEachReadableRow(content, (text, _parts, lines) => output.push(lines ? lines.join("\n") : text));
+  return output.join("\n");
+}
+
 export function recoverBody(view) {
   const input = view.split('\n'),
     lines = [];

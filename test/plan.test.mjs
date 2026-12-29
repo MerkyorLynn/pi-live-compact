@@ -402,3 +402,27 @@ test("adaptive guard protects the active user span below window pressure and rel
     else process.env.PI_LIVE_COMPACT_KEEP_ROUNDS = prevKeep;
   }
 });
+
+test("L2 guards active work across verified working anchors and closes it for real user boundaries", () => {
+  const source = { kind: "plugin:windows-computer-use", form: "working-anchor" };
+  const content = [{ type: "text", text: "[Working Anchor] status" }];
+  const anchor = { role: "user", source, content };
+  const check = message => selectCuts(indexed([user("request"), round("active", "bash", "x".repeat(8000)),
+    { sourceId: "note", message }]), { totalTokens: 80000, guardUserSpans: 1 }).map(c => c.targetId);
+  assert.deepEqual(check(anchor), []);
+  assert.deepEqual(check({ ...anchor, content: content[0].text }), []);
+  for (const untrusted of [{ ...anchor, source: undefined }, { ...anchor, source: { ...source, kind: "plugin:other" } },
+    { ...anchor, content: [...content, ...content] }]) assert.deepEqual(check(untrusted), ["active"]);
+});
+
+test("optional backup cannot bypass mismatched recall identities or oversized metadata", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-lc-identity-"));
+  const original = { targetId: "id", toolCallId: "first", text: "same" };
+  const store = cut => rememberOriginal(cut, "s", root);
+  assert.equal(store(original).status, "stored");
+  const reused = { ...original, toolCallId: "other" };
+  const largeMeta = { ...original, targetId: "second", toolName: "x".repeat(65536) };
+  assert.equal(store(reused).status, "mismatch");
+  assert.equal(store(largeMeta).status, "full");
+  assert.deepEqual(applyShadowGate([reused, largeMeta], store, false), []);
+});

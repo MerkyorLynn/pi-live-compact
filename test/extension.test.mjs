@@ -449,3 +449,45 @@ test("default adaptive guard skips active single-user task below pressure, batch
   assert.equal(lastTurn.guardUserSpans, 0);
   assert.equal(lastTurn.pressureTokens, 850_000);
 });
+
+test("commandless Billion inline owns L1, L2 and L3 while both recall tools keep working", async t => {
+  const { rememberOriginal, shadowRecords } = await import("../src/shadow.mjs");
+  const changes = { BILLION_CONTEXT_NATIVE: "pi", PI_LIVE_COMPACT_RECALL: "1" };
+  for (const [key, value] of Object.entries(changes)) {
+    const before = process.env[key];
+    t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+    process.env[key] = value;
+  }
+  const id = "inline";
+  const shadow = process.env.PI_LIVE_COMPACT_SHADOW;
+  const old = { targetId: "original", toolCallId: "historic", text: "preserved text" };
+  assert.equal(rememberOriginal(old, id, shadow).status, "stored");
+  const tools = {}, hooks = {};
+  const registered = [{ name: "compress", sourceInfo: { path: "/node_modules/billion-context/dist/agent/pi-native.js" } }];
+  piLiveCompact({
+    getCommands: () => [], getAllTools: () => registered,
+    on(name, handler) { hooks[name] = handler; },
+    registerTool(tool) { tools[tool.name] = tool; },
+  });
+  const entries = contextEntries();
+  const ctx = { getContextUsage: () => ({ tokens: 198000, contextWindow: 200000 }), sessionManager: {
+    getSessionId: () => id, buildSessionProjection: () => ({ entries }),
+  } };
+  hooks.session_start({}, ctx);
+  t.after(() => hooks.session_shutdown({}, ctx));
+  const read = (name, args) => tools[name].execute("read", args, undefined, undefined, ctx);
+  const ingress = { toolName: "read", toolCallId: "large", content: [{ type: "text", text: "x".repeat(250000) }] };
+  assert.equal(hooks.tool_result(ingress, ctx), undefined);
+  assert.equal(hooks.turn_end(boundary(), ctx), undefined);
+  assert.equal(hooks.context({ messages: entries.flatMap(e => e.messages) }, ctx), undefined);
+  await assert.rejects(read("live_compact_context", { action: "fold" }), /Billion Context/);
+  for (const result of [await read("live_compact_recall", { toolCallId: "historic" }),
+    await read("live_compact_context", { action: "read", target: "historic" })]) {
+    assert.ok(result.content[0].text.endsWith(old.text));
+  }
+  assert.equal([...shadowRecords(id, shadow)].length, 1);
+  registered.length = 0;
+  assert.ok(hooks.tool_result(ingress, ctx));
+  assert.ok(hooks.context({ messages: entries.flatMap(e => e.messages) }, ctx));
+  assert.ok(hooks.turn_end(boundary(), ctx)?.entries.length);
+});

@@ -156,3 +156,32 @@ test("readable transcript preserves whitespace, duplicate JSON keys, large numbe
   assert.doesNotMatch(directory(messages, "fold:abc", false).transcript, /@@json-layout/);
   assert.equal(recoverBody(readable("@@continued 8")), "@@continued 8");
 });
+
+test("PowerShell tracks literal reads across drive-letter case and ignores non-read operands", () => {
+  const root = "C:\\user data\\vault", name = "a".repeat(32) + ".txt";
+  const file = "'c:\\user data\\vault\\" + name + "'";
+  const read = command => readTargets("powershell", JSON.stringify({ command }), root);
+  for (const command of ["Get-Content -LiteralPath", "GC -path", "cat -Raw", "get-content -Encoding utf8 -Path"]) {
+    assert.deepEqual(read(command + " " + file + " | Select-Object -First 2"), [name]);
+  }
+  for (const command of ["Set-Content -Path", "Out-File", "echo", "Remove-Item", "Get-Content input >", "Write-Host"]) {
+    assert.deepEqual(read(command + " " + file), []);
+  }
+  const files = new Set();
+  readTargets("pwsh", JSON.stringify({ cmd: 'gc -LiteralPath "c:\\repo\\src.js" -Tail 10' }), root, files);
+  assert.deepEqual([...files], ["C:/repo/src.js"]);
+});
+
+test("PowerShell single quotes preserve dollar signs and decode doubled apostrophes", () => {
+  const name = "b".repeat(32) + ".txt";
+  for (const folder of ["$data", "O'Brien", "O'Brien $data"]) {
+    const root = "C:\\" + folder + "\\vault";
+    const path = root + "\\" + name;
+    const command = "Get-Content -LiteralPath '" + path.replaceAll("'", "''") + "'";
+    assert.deepEqual(readTargets("powershell", JSON.stringify({ command }), root), [name], folder);
+  }
+  const files = new Set();
+  const cmd = "gc 'c:\\$data\\O''Brien.txt' | cat; gc \"C:\\$data\\other.txt\"; gc $dynamic";
+  readTargets("pwsh", JSON.stringify({ cmd }), undefined, files);
+  assert.deepEqual([...files], ["C:/$data/O'Brien.txt"]);
+});

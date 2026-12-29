@@ -1,5 +1,6 @@
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { RECALL_MAX_BYTES } from "./shadow.mjs";
 
 export const CHUNK_MIN = 1000;
 export const POINTER_TOKENS = 32000;
@@ -161,6 +162,19 @@ export function textOf(content) {
     .join("\n");
 }
 
+// Only a typed, single-text status from this exact adapter is transparent.
+// Unknown sources, plain user lookalikes and mixed payloads stay protected.
+export function isGenuineUserMessage(message) {
+  if (message?.role !== "user") return false;
+  const { source, content } = message;
+  if (source?.kind !== "plugin:windows-computer-use" || source.form !== "working-anchor") return true;
+  if (typeof content === "string") return !content.trim();
+  if (!Array.isArray(content) || content.length !== 1) return true;
+  const block = content[0];
+  return block?.type !== "text" || typeof block.text !== "string" || !block.text.trim() ||
+    Object.keys(block).some(key => key !== "type" && key !== "text");
+}
+
 export function isCard(content) {
   return textOf(content).startsWith(CARD_HEADER);
 }
@@ -260,7 +274,7 @@ export function roundsFromProjection(entries) {
       current.end = index;
       return;
     }
-    if (message.role === "user" || message.role === "assistant" || isCard(message.content)) {
+    if (message.role === "user" ? isGenuineUserMessage(message) : message.role === "assistant" || isCard(message.content)) {
       if (current) {
         rounds.push(current);
         current = null;
@@ -274,6 +288,8 @@ export function roundsFromProjection(entries) {
 function resultView(entry) {
   const message = entry.message;
   const text = textOf(message.content);
+  // L2 stores the joined text verbatim, including separators between blocks.
+  if (Buffer.byteLength(text) > RECALL_MAX_BYTES || !text.isWellFormed()) return;
   const images = Array.isArray(message.content)
     ? message.content.filter((block) => block?.type === "image")
     : [];
@@ -296,11 +312,7 @@ export function shouldDrain(totalTokens, drain = false, startTokens = URGENT_TOK
 }
 
 export function lastUserIndex(entries) {
-  let found = -1;
-  entries.forEach((entry, index) => {
-    if (entry.message?.role === "user") found = index;
-  });
-  return found;
+  return entries.findLastIndex(entry => isGenuineUserMessage(entry.message));
 }
 
 function retainedRounds(rounds, keepRounds, keepTokens) {
@@ -333,7 +345,7 @@ export function selectCuts(entries, options = {}) {
   const guardUserSpans = options.guardUserSpans ?? resolveGuardUserSpans(process.env, {
     totalTokens, contextWindow: options.contextWindow, startTokens: options.startTokens,
   });
-  const userIndices = entries.flatMap((entry, index) => entry.message?.role === "user" ? [index] : []);
+  const userIndices = entries.flatMap((entry, index) => isGenuineUserMessage(entry.message) ? [index] : []);
   const guardAt = guardUserSpans > 0 && userIndices.length >= guardUserSpans
     ? userIndices[userIndices.length - guardUserSpans]
     : -1;
@@ -347,7 +359,7 @@ export function selectCuts(entries, options = {}) {
     for (const entry of round.results) {
       if (entry.index <= floor) continue;
       const view = resultView(entry);
-      if (!view.targetId || view.card || options.excluded?.has(view.targetId)) continue;
+      if (!view?.targetId || view.card || options.excluded?.has(view.targetId)) continue;
       if (view.tokens < settings.chunkMin) continue;
       if (view.isError && (!settings.cutFailed || view.tokens < settings.failedMin)) continue;
       const call = round.calls.find((candidate) => candidate.id === view.toolCallId);
@@ -373,8 +385,8 @@ export function applyShadowGate(cuts, remember, requireBackup = resolveRequireBa
   const accepted = [];
   for (const cut of cuts) {
     const backup = remember(cut);
-    if (backup.status === "mismatch" || (requireBackup && backup.status === "unavailable")) continue;
-    accepted.push({ ...cut, backup });
+    const readable = backup.status === "stored" || backup.status === "exists";
+    if (readable || (!requireBackup && backup.status === "unavailable")) accepted.push({ ...cut, backup });
   }
   return accepted;
 }

@@ -1,6 +1,6 @@
-import { recallShadow } from "./recall.mjs";
+import { matchWindow, MAX_QUERY_CHARS, recallShadow } from "./recall.mjs";
 import { groupsOf } from "./penro-fold.js";
-import { safeSliceStart, textOf } from "./plan.mjs";
+import { textOf } from "./plan.mjs";
 
 const kind = Symbol.for("TypeBox.Kind");
 const string = maxLength => ({ [kind]: "String", type: "string", minLength: 1, maxLength });
@@ -19,7 +19,7 @@ function withHint(result, controller, explicitLimit) {
 function findGroups(items, controller, args) {
   const queries = args.queries ?? [args.query];
   if (!Array.isArray(queries) || !queries.length || queries.length > 8 ||
-      queries.some(q => typeof q !== "string" || !q.trim() || q.length > 512)) throw Error("Expected 1–8 literal queries");
+      queries.some(q => typeof q !== "string" || !q.trim() || q.length > MAX_QUERY_CHARS)) throw Error("Expected 1–8 literal queries");
   const paper = controller.settings.preset === "paper-v1";
   const groups = groupsOf(items);
   const latest = groups.findLastIndex(g => g.kind === "user");
@@ -27,13 +27,19 @@ function findGroups(items, controller, args) {
   for (const [index, group] of groups.entries()) {
     if (!group.complete || (index >= latest && !controller.grant?.spans.has(group.id))) continue;
     const text = group.messages.map(m => textOf(m.content)).join("\n");
-    const at = queries.map(q => text.indexOf(q)).find(n => n >= 0);
-    if (at !== undefined) {
+    const query = queries.find(q => text.includes(q));
+    if (query !== undefined) {
       if (matches.length >= 20) {
         if (paper) throw Error("More than 20 matches; narrow queries.");
         return { matches, truncated: true, hint: "20 matches reached. Narrow the query or specify a target and line range." };
       }
-      matches.push({ id: group.id, tokens: group.tokens, cue: safeSliceStart(text.slice(Math.max(0, at - 35)), 160) });
+      const at = text.indexOf(query);
+      const start = at ? text.lastIndexOf("\n", at - 1) + 1 : 0;
+      const end = text.indexOf("\n", at + query.length);
+      const body = text.slice(start, end < 0 ? undefined : end);
+      const column = at - start;
+      const { preview, ...position } = matchWindow(body, column, query.length, body.includes(query, column + 1));
+      matches.push({ id: group.id, tokens: group.tokens, line: text.slice(0, at).split("\n").length, ...position, cue: preview });
     }
   }
   return withHint({ matches }, controller, args.limit !== undefined);
@@ -47,7 +53,7 @@ export function contextTool(access) {
     description: "Read archived output by ingress:id, cut:id, toolCallId, fold:index, fold:id:catalog or fold:id#L1-L20. Find literal query in a target or queries in completed groups. Only on a current notice, call fold (alias replace) alone with ordered changes. Use text:null to delete whole groups. For disjoint summary merges, delete earlier summaries and put the merged state on the later span.",
     parameters: object({
       action: { ...string(7), enum: ["read", "find", "fold", "replace"] },
-      target: string(300), query: string(512), queries: array(string(512)),
+      target: string(300), query: string(MAX_QUERY_CHARS), queries: array(string(MAX_QUERY_CHARS)),
       offset: integer, limit: integer, charOffset: integer,
       changes: array(object({
         start_id: { ...string(256), description: 'First group ID from the current notice. For A..B use {start_id: "A", end_id: "B"}. For one group use its ID and omit end_id.' },

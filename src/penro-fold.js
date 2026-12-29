@@ -2,7 +2,7 @@
 // Pi owns the log. Only return native drafts at a completed boundary.
 import { randomUUID } from "node:crypto";
 import { checkpoint, checkpointId, checkpointMinima, checkpointMinimum, directoryText } from "./penro-directory.js";
-import { estimateTokens, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
+import { estimateTokens, isGenuineUserMessage, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
 import { deletionBoundaryError, fidelityContract, inventoryContext, safeFoldGroups } from "./penro-policy.js";
 import { RECALL_MAX_BYTES, rememberOriginal, sha256 } from "./shadow.mjs";
 
@@ -15,7 +15,7 @@ function cue(text) {
   const prefix = clean(text.slice(0, 128));
   return safeSliceStart(prefix.length > 64 || text.length <= 128 ? prefix : clean(text), 64);
 }
-const fingerprint = group => sha256(JSON.stringify([group.ids, group.messages]));
+export const groupFingerprint = group => sha256(JSON.stringify([group.ids, group.messages]));
 const MAX_FOLD_CHANGES = 8;
 const MAX_NOTICE_TOKENS = 800;
 
@@ -276,10 +276,31 @@ function splitRun(run, urgent, est, tailForWork, views = new Map(), cache) {
 
 const archiveBytes = messages => Buffer.byteLength(JSON.stringify(messages));
 
+function isAnchor({ message }) {
+  return message.role === "user" && !isGenuineUserMessage(message);
+}
+
+// Retain status sources for prefix validation and source collision checks.
+// They consume context but are never offered, archived or edited.
+function anchorGroup({ sourceId, message }) {
+  return { id: "r" + sourceId, kind: "anchor", ids: [sourceId], messages: [message],
+    complete: false, tokens: estimateTokens(textOf(message.content)), maintenance: false };
+}
+
+export function foldMessageTokens({ content }) {
+  return estimateTokens(typeof content === "string" ? content :
+    (content ?? []).map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n"));
+}
+
 export function groupsOf(items, log) {
   const groups = [];
   for (let i = 0; i < items.length; i++) {
     const { message, sourceId } = items[i];
+    if (isAnchor(items[i])) {
+      groups.push(anchorGroup(items[i]));
+      continue;
+    }
+    const anchors = [];
     const ids = [sourceId];
     const messages = [message];
     const tools = calls(message);
@@ -288,7 +309,12 @@ export function groupsOf(items, log) {
     let complete = message.role === "assistant" && Array.isArray(message.content)
       && pending.size === tools.length && !["aborted", "error", "length"].includes(message.stopReason);
     if (message.role === "assistant") {
-      while (items[i + 1]?.message.role === "toolResult") {
+      while (items[i + 1]) {
+        if (pending.size && isAnchor(items[i + 1])) {
+          anchors.push(anchorGroup(items[++i]));
+          continue;
+        }
+        if (items[i + 1].message.role !== "toolResult") break;
         const result = items[++i];
         const { toolCallId, toolName } = result.message;
         if (!toolCallId || pending.get(toolCallId) !== toolName || !pending.delete(toolCallId)) complete = false;
@@ -299,8 +325,7 @@ export function groupsOf(items, log) {
     complete &&= pending.size === 0 && ids.every(Boolean) &&
       messages.every(m => Array.isArray(m.content) && !m.content.some(b => b.type === "image"));
     const kind = message.role === "user" ? "user" : checkpointId(message) ? "summary" : "work";
-    const tokens = messages.reduce((sum, m) => sum + estimateTokens(typeof m.content === "string"
-      ? m.content : (m.content ?? []).map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n")), 0);
+    const tokens = messages.reduce((sum, m) => sum + foldMessageTokens(m), 0);
     const group = { id: (kind === "summary" ? "x" : "r") + sourceId, kind, ids, messages, complete, tokens, maintenance };
     // Completion controls pairing and search. Only archivable groups can
     // supply relief, but the entire projection still contributes pressure.
@@ -310,12 +335,37 @@ export function groupsOf(items, log) {
       if (!group.archivable) log?.({ event: "fold_excluded", reason: "archive_limit",
         id: group.id, bytes: group.archiveBytes, limit: RECALL_MAX_BYTES });
     }
-    groups.push(group);
+    groups.push(group, ...anchors);
   }
   return groups;
 }
 
 export const activeUser = groups => groups.findLast(g => g.kind === "user")?.id;
+
+// A system/custom entry can interrupt an otherwise paired historical
+// exchange. It stays ineligible, but only genuinely outstanding calls
+// should block a new solitary maintenance call.
+function hasUnpairedCalls(groups) {
+  const pending = new Map();
+  for (const group of groups) {
+    if (group.complete && !pending.size) continue;
+    for (const message of group.messages) {
+      if (message.role === "toolResult") {
+        if (!pending.size) continue;
+        const { toolCallId, toolName } = message;
+        if (!toolCallId || pending.get(toolCallId) !== toolName || !pending.delete(toolCallId)) return true;
+      } else if (message.role === "assistant") {
+        if (pending.size) return true;
+        for (const { id, name } of calls(message)) {
+          if (!id || !name || pending.has(id)) return true;
+          pending.set(id, name);
+        }
+      } else if (pending.size && group.kind !== "anchor" &&
+          !["system", "custom", "customMessage", "custom_message"].includes(message.role)) return true;
+    }
+  }
+  return pending.size > 0;
+}
 
 export function soloCall(groups, callId, completed = false) {
   const group = groups.at(-1);
@@ -323,7 +373,7 @@ export function soloCall(groups, callId, completed = false) {
   if (!callId || outer.length !== 1 || outer[0].id !== callId || outer[0].name !== "live_compact_context" ||
       group.messages.length !== (completed ? 2 : 1) ||
       (completed && (!group.complete || group.messages[1].isError)) ||
-      groups.slice(0, -1).some(g => !g.complete && calls(g.messages[0]).length && g.messages.length <= calls(g.messages[0]).length)) {
+      hasUnpairedCalls(groups.slice(0, -1))) {
     throw Error("Fold must be called alone");
   }
   return group;
@@ -393,6 +443,7 @@ function selectRanges(groups, eligible, est, decision, tier, { prior, log, tailF
   const safe = memo ? memo.safe ??= safeFoldGroups(groups, () => true) : safeFoldGroups(groups, eligible);
   let run;
   for (const [index, g] of groups.entries()) {
+    if (g.kind === "anchor") continue;
     // An excluded or stale group can separate independently usable blocks.
     // Keep its position for boundary validation without granting its ID.
     if (g.kind !== "user" && g.complete && !g.maintenance) order[g.kind].push(g.id);
@@ -401,7 +452,7 @@ function selectRanges(groups, eligible, est, decision, tier, { prior, log, tailF
     if (bytes > RECALL_MAX_BYTES && eligible(g)) {
       log?.({ event: "fold_excluded", reason: "archive_limit", id: g.id, bytes, limit: RECALL_MAX_BYTES });
     }
-    if (!allowed || bytes > RECALL_MAX_BYTES || (prior && prior.spans.get(g.id) !== fingerprint(g))) {
+    if (!allowed || bytes > RECALL_MAX_BYTES || (prior && prior.spans.get(g.id) !== groupFingerprint(g))) {
       run = undefined;
       continue;
     }
@@ -509,7 +560,7 @@ export function makeGrant(groups, decision, tier, prior, log, est) {
   if (!notice) return;
   const spans = new Map(), blocks = new Map();
   for (const [i, range] of shown.entries()) for (const g of range.groups) {
-    spans.set(g.id, fingerprint(g));
+    spans.set(g.id, groupFingerprint(g));
     blocks.set(g.id, i);
   }
   const visible = id => spans.has(id);
@@ -552,13 +603,14 @@ function blockingReason(group, kind, spans) {
   if (!group.complete) return "incomplete group";
   if (group.kind !== kind) return "different kind: " + group.kind;
   if (!spans.has(group.id)) return "unauthorized group";
-  if (spans.get(group.id) !== fingerprint(group)) return "stale group";
+  if (spans.get(group.id) !== groupFingerprint(group)) return "stale group";
 }
 
 function largestBlockHint(groups, grant, safe) {
   // Recheck whole listed blocks in their original order, including interior
   // groups that may have disappeared or changed since the invitation.
   if (!grant.ranges?.length || !grant.blocks) return "";
+  groups = groups.filter(g => g.kind !== "anchor");
   const members = grant.ranges.map(() => []);
   for (const [id, index] of grant.blocks) members[index]?.push(id);
   const candidates = grant.ranges.toSorted((a, b) => b.tokens - a.tokens);
@@ -604,7 +656,8 @@ export function planFold(groups, grant, changes) {
       throw Error("Invalid fold summary. Use nonempty text up to 32000 characters without archive markers, or null to delete.");
     }
     previous = end;
-    const span = groups.slice(start, end + 1);
+    if (groups[start].kind === "anchor" || groups[end].kind === "anchor") throw Error("Protected status source");
+    const span = groups.slice(start, end + 1).filter(g => g.kind !== "anchor");
     for (const g of span) {
       const reason = blockingReason(g, span[0].kind, grant.spans) || (!safe.has(g) && "protected source");
       if (reason) {
@@ -672,7 +725,7 @@ export function planFold(groups, grant, changes) {
     const transferred = deleted.reduce((sum, p) => sum + p.observation.removedTokens, 0);
     const minimum = obs.kind === "fold" ? 1 : minimumSaving(obs.removedTokens);
     if (!plan.override && !plan.correction && obs.removedTokens + transferred - obs.summaryTokens < minimum) {
-      throw Error("Insufficient net saving");
+      throw Object.assign(Error("Insufficient net saving"), { unprofitable: plan.groupIds });
     }
   }
   return plans;

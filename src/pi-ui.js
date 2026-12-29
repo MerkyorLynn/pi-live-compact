@@ -13,7 +13,7 @@ function lines(state, compact = false) {
   const mode = !settings.ingressOffload && !settings.stageFold ? "classic" : settings.localCut ? "hybrid" : "penro";
   const badge = state.owner ? "standby" : state.enabled === false ? "disabled" : state.frozen ? "frozen" : state.appendOnly ? "append-only" : grant ? "notice" : mode;
   const title = "Live Compact [" + mode + "/" + settings.preset + "]" + (badge === mode ? "" : " " + badge) +
-    (state.penro.foldPaused() ? " L3-paused" : "");
+    (state.penro.foldPaused() ? " L3-paused" : state.penro.stalled() ? " no-progress" : "");
   const cache = stats.input ? Math.round(100 * stats.cached / stats.input) + "%" : "—";
   if (compact) return [
     title.replace("Live Compact ", "LC"),
@@ -85,6 +85,7 @@ export function registerControls(pi, access) {
             message = "Live Compact " + (state.frozen ? "frozen" : "unfrozen");
           }
           state.penro.invalidate();
+          state.penro.resetProgress();
           state.penro.prepared = undefined;
           state.penro.lastRead.clear();
           state.pending = [];

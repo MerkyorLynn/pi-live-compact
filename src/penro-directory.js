@@ -1,6 +1,6 @@
 // Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
 import { estimateTokens, isCard, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
-import { readable } from "./penro-structure-view.js";
+import { forEachReadableRow } from "./penro-structure-view.js";
 import { validArchiveId } from "./penro-ids.js";
 
 export function checkpointId(message) {
@@ -23,23 +23,54 @@ function messageLinks(message) {
 
 // Cumulative line costs let overlapping ranges pack a span without rendering
 // or splitting the body again. Only recall needs the actual transcript.
-function lineCosts(message, structured, lines) {
-  const id = message.toolCallId;
-  const body = structured ? readable(message.content)
-    : message.content.map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n");
+function lineCosts(message, structured, output) {
   const costs = [0];
-  for (let line of [message.role + (id ? " " + id : ""), ...body.split("\n")]) {
-    do {
-      let part = safeSliceStart(line, 6000);
-      let tokens = estimateTokens(part);
-      while (tokens > 1950) {
-        part = safeSliceStart(part, Math.ceil(part.length / 2));
-        tokens = estimateTokens(part);
+  const search = output?.search;
+  function append(text, parts, lines) {
+    // One UTF-16 unit costs at most 1.5 tokens. Most log lines need
+    // neither clipping nor a transcript during speculative pricing.
+    if (!output && !parts && text.length < 1000) {
+      costs.push(costs[costs.length - 1] + estimateTokens(text) + 1);
+      return;
+    }
+    const first = search && output.lines.length + 1;
+    let segments, offset = 0;
+    for (let index = 0; index < (lines?.length ?? 1); index++) {
+      let line = lines ? lines[index] : text;
+      // Continued rows begin with a header. Count the unescaped payload
+      // once per fragment, regardless of the rendered quotes and escapes.
+      if (search && parts && index > 0) {
+        (segments ??= []).push({ line: output.lines.length + 1, offset });
+        offset += parts[index - 1].length;
       }
-      costs.push(costs.at(-1) + tokens + 1);
-      lines?.push(part);
-      line = line.slice(part.length);
-    } while (line);
+      do {
+        let part = safeSliceStart(line, 6000);
+        let tokens = estimateTokens(part);
+        while (tokens > 1950) {
+          part = safeSliceStart(part, Math.ceil(part.length / 2));
+          tokens = estimateTokens(part);
+        }
+        costs.push(costs.at(-1) + tokens + 1);
+        output?.lines.push(part);
+        if (search && !parts && (offset || line.length !== part.length)) {
+          (segments ??= []).push({ line: output.lines.length, offset });
+          offset += part.length;
+        }
+        line = line.slice(part.length);
+      } while (line);
+    }
+    if (search) {
+      search.lines.push(text);
+      search.locations.push(segments ?? first);
+    }
+  }
+  const id = message.toolCallId;
+  append(message.role + (id ? " " + id : ""));
+  if (structured) {
+    forEachReadableRow(message.content, append);
+  } else {
+    const body = message.content.map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n");
+    for (const text of body.split("\n")) append(text);
   }
   return costs;
 }
@@ -100,7 +131,7 @@ function closeSpan(span) {
 
 // Links precede all spans, even when the referenced message is beyond the
 // inline cutoff. Keep direct edges only, never flatten their descendants.
-function* entries(messages, target, structured, views, lines) {
+function* entries(messages, target, structured, views, output) {
   const prepared = messages.map(message => messageView(message, views));
   const links = new Set();
   for (const view of prepared) for (const link of view.links) links.add(link);
@@ -108,7 +139,7 @@ function* entries(messages, target, structured, views, lines) {
 
   const span = openSpan();
   for (const view of prepared) {
-    const costs = view.costs ??= lineCosts(view.message, structured, lines);
+    const costs = view.costs ??= lineCosts(view.message, structured, output);
     let start = 0;
     while ((start = extendSpan(span, view, start)) < costs.length - 1) {
       yield spanEntry(span, target);
@@ -207,10 +238,12 @@ export function checkpointMinima(messages, offsets, views = new Map(), rows = []
   return rows;
 }
 
-export function directory(messages, target, structured = true) {
+export function directory(messages, target, structured = true, searchable = false) {
   const lines = [];
-  const catalog = [...entries(messages, target, structured, undefined, lines)];
+  const search = searchable ? { lines: [], locations: [] } : undefined;
+  const catalog = [...entries(messages, target, structured, undefined, { lines, search })];
   return {
+    ...(search ? { search } : {}),
     transcript: lines.join("\n"),
     catalog: catalog.join("\n"),
     text: inlineDirectory(catalog, target),

@@ -46,11 +46,13 @@ function structured(text, lines, preset) {
     const leading = /^\s*[[{]/.exec(text);
     if (!leading) return;
     openAt = leading[0].length - 1;
-  } else if (!/^[\s[{]/.test(text)) return;
+  } else if (!/^[\s[{"\dtfn-]/.test(text)) return;
   const keys = paper ? obj => Object.keys(obj).slice(0, 32).join(", ").slice(0, 500) : previewKeys;
   try {
     const obj = JSON.parse(text);
-    if (!obj || typeof obj !== "object") return;
+    // Preserve the source spelling of scalar values, including numbers
+    // outside JS precision. An oversized string or number is indivisible.
+    if (obj === null || typeof obj !== "object") return paper ? undefined : jsonValuePreview(text, 1000);
     if (Array.isArray(obj)) {
       if (!obj.length) return paper ? undefined : "JSON array (0)";
       const [first, last] = paper
@@ -68,10 +70,11 @@ function structured(text, lines, preset) {
     const first = JSON.parse(records[0]);
     for (const line of [...records.slice(0, 16), ...records.slice(-16)]) {
       const record = JSON.parse(line);
-      if (!record || typeof record !== "object" || Array.isArray(record)) return;
+      if (!record || typeof record !== "object" || (paper && Array.isArray(record))) return;
     }
     const sample = line => paper ? line.slice(0, 700) : jsonPreview(line, 700);
-    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${sample(records[0])}\nLast: ${sample(records.at(-1))}`;
+    const fields = Array.isArray(first) ? "" : " keys: " + keys(first);
+    return `NDJSON (${records.length} records)${fields}\nFirst: ${sample(records[0])}\nLast: ${sample(records.at(-1))}`;
   } catch {}
 }
 
@@ -146,7 +149,8 @@ export function offload(event, ctx, state, controller, settings, guarded) {
   const total = estimateTokens(text);
   if (!large && total <= floor) return;
   const lines = text.split("\n");
-  const body = (!isError && structured(text, lines, controller.settings.preset)) || excerpt(lines);
+  const { preset } = controller.settings;
+  const body = ((!isError || preset !== "paper-v1") && structured(text, lines, preset)) || excerpt(lines);
   const target = "ingress:" + callId;
   const preview = `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines, ~${total} tokens. Use live_compact_context read ${target}#L1-L120 or find with query.]`;
   const cost = estimateTokens(preview);

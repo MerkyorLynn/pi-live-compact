@@ -10,59 +10,105 @@ const MAX_MATCHES = 100;
 const MAX_HIT_LINES = 5;
 const MAX_PREVIEW_CHARS = 160;
 export const RECALL_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+export const MAX_QUERY_CHARS = 512;
+
+// String indices and fragment offsets are zero-based UTF-16 code units.
+// Expand for long literal queries, but keep even a greedy regex bounded.
+export function matchWindow(text, at, length, more) {
+  const width = Math.max(MAX_PREVIEW_CHARS, Math.min(MAX_QUERY_CHARS, length));
+  const padding = Math.max(0, Math.floor((width - length) / 2));
+  let start = Math.max(0, Math.min(at - padding, text.length - width));
+  const end = start + width;
+  if (start && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+  const preview = safeSliceStart(text.slice(start, end + 1), end - start).toWellFormed();
+  return { matchColumn: at, preview, ...(more ? { more: true } : {}) };
+}
+
+function hit(lines, locations, { index, at, length, more, from = 0, to }) {
+  const location = locations?.[index] ?? index + 1;
+  const physical = column => typeof location === "number" ? location :
+    location.findLast(part => part.offset <= column).line;
+  const line = physical(at);
+  const endLine = physical(at + Math.max(0, length - 1));
+  const window = matchWindow(lines[index].slice(from, to), at - from, length, more);
+  return { line, ...(endLine > line ? { endLine } : {}), ...window, matchColumn: at };
+}
+
+// Restrict the searchable interval before matching. A later occurrence in
+// the requested #L range must not be hidden by an earlier one outside it.
+function literalHits(record, query, limit, start = 1, end = Infinity) {
+  const { lines, locations } = record.search ?? { lines: record.text.split("\n") };
+  const hits = [];
+  for (let index = locations ? 0 : start - 1; index < lines.length; index++) {
+    const location = locations?.[index] ?? index + 1;
+    const text = lines[index];
+    let from = 0, to = text.length;
+    if (typeof location === "number") {
+      if (location < start) continue;
+      if (location > end) break;
+    } else {
+      if (location.at(-1).line < start) continue;
+      if (location[0].line > end) break;
+      from = location.find(part => part.line >= start).offset;
+      to = location.find(part => part.line > end)?.offset ?? to;
+    }
+    const at = text.indexOf(query, from);
+    if (at < 0 || at + query.length > to) continue;
+    const next = text.indexOf(query, at + 1);
+    const more = next >= 0 && next + query.length <= to;
+    hits.push(hit(lines, locations, { index, at, length: query.length, more, from, to }));
+    if (hits.length === limit) break;
+  }
+  return hits;
+}
+
 const regexMatchLines = new Script(`
   expression.lastIndex = 0;
   if (!expression.test(text)) {
     result = null;
   } else {
-    const lines = text.split("\\n");
     const found = [];
-    let more = false;
-    for (let i = 0; i < lines.length; i++) {
+    for (let index = 0; index < lines.length; index++) {
       expression.lastIndex = 0;
-      if (!expression.test(lines[i])) continue;
-      if (found.length < maxLines) {
-        found.push({ line: i + 1, raw: lines[i].slice(0, maxPreview + 1) });
-      } else {
-        more = true;
-        break;
-      }
+      const match = expression.exec(lines[index]);
+      if (!match) continue;
+      const at = match.index;
+      const unicode = expression.unicode || expression.unicodeSets;
+      expression.lastIndex = at + (unicode && lines[index].codePointAt(at) > 0xffff ? 2 : 1);
+      const next = expression.exec(lines[index]);
+      found.push({ index, at, length: match[0].length, more: next !== null && next.index > at });
+      if (found.length > maxLines) break;
     }
-    result = { found, more };
+    result = found;
   }
 `);
 
 function matcher(pattern) {
   const regex = /^\/(.*)\/([a-z]*)$/s.exec(pattern);
-  if (!regex) {
-    return (text) => {
-      if (!text.includes(pattern)) return null;
-      const lines = text.split("\n");
-      const matchLines = [];
-      let moreMatches = false;
-      for (let i = 0; i < lines.length; i++) {
-        if (!lines[i].includes(pattern)) continue;
-        if (matchLines.length < MAX_HIT_LINES) {
-          matchLines.push({ line: i + 1, preview: safeSliceStart(lines[i], MAX_PREVIEW_CHARS) });
-        } else {
-          moreMatches = true;
-          break;
-        }
-      }
-      return { matchLines, ...(moreMatches ? { moreMatches: true } : {}) };
-    };
+  let context;
+  if (regex) {
+    const flags = regex[2].includes("g") ? regex[2] : regex[2] + "g";
+    context = createContext({ expression: new RegExp(regex[1], flags), maxLines: MAX_HIT_LINES });
   }
-  const context = createContext({
-    expression: new RegExp(regex[1], regex[2]), text: "", maxLines: MAX_HIT_LINES, maxPreview: MAX_PREVIEW_CHARS, result: null,
-  });
-  return (text) => {
-    context.text = text;
-    context.result = null;
-    regexMatchLines.runInContext(context, { timeout: 250 });
-    const outcome = context.result;
-    if (!outcome) return null;
-    const matchLines = Array.from(outcome.found, ({ line, raw }) => ({ line, preview: safeSliceStart(raw, MAX_PREVIEW_CHARS) }));
-    return { matchLines, ...(outcome.more ? { moreMatches: true } : {}) };
+  return record => {
+    let matchLines;
+    if (context) {
+      context.lines = record.search?.lines ?? record.text.split("\n");
+      context.text = record.search ? context.lines.join("\n") : record.text;
+      context.result = null;
+      regexMatchLines.runInContext(context, { timeout: 250 });
+      if (!context.result) return null;
+      matchLines = Array.from(context.result, m => hit(context.lines, record.search?.locations, m));
+    } else {
+      if (!record.search && !record.text.includes(pattern)) return null;
+      matchLines = literalHits(record, pattern, MAX_HIT_LINES + 1);
+      if (!matchLines.length) {
+        if (!pattern.includes("\n")) return null;
+        if (record.search && !record.search.lines.join("\n").includes(pattern)) return null;
+      }
+    }
+    const moreMatches = matchLines.length > MAX_HIT_LINES || matchLines.some(m => m.more);
+    return { matchLines: matchLines.slice(0, MAX_HIT_LINES), ...(moreMatches ? { moreMatches } : {}) };
   };
 }
 
@@ -115,11 +161,11 @@ function foldIndex(sessionId, root) {
   return { toolCallId: "fold:index", text, lines: rows.length, bytes: Buffer.byteLength(text) };
 }
 
-function renderArchive(record, catalog) {
+function renderArchive(record, catalog, searchable = false) {
   if (record.archiveKind !== "fold") return record;
-  const pages = directory(JSON.parse(record.text), record.targetId, record.transcriptVersion === 2);
+  const pages = directory(JSON.parse(record.text), record.targetId, record.transcriptVersion === 2, searchable && !catalog);
   const text = catalog ? pages.catalog : pages.transcript;
-  return { ...record, text, lines: text.split("\n").length };
+  return { ...record, text, search: pages.search, lines: text.split("\n").length };
 }
 
 function readTarget(args, sessionId, root, onRead) {
@@ -146,7 +192,7 @@ function readTarget(args, sessionId, root, onRead) {
         const found = readShadowRecord(ref, sessionId,
           base.startsWith("cut:") ? { cutId: id } : { toolCallId: id });
         if (found) {
-          record = renderArchive(found, catalog);
+          record = renderArchive(found, catalog, query !== undefined);
           // File reads and all tool aliases identify the same verified body.
           // Ingress uses the original trial key, even after settlement.
           if (!catalog) source = found.archiveKind === "ingress" ? found.targetId : ref.key + ".txt";
@@ -160,15 +206,9 @@ function readTarget(args, sessionId, root, onRead) {
   }
   if (!record) return { error: "当前会话中没有该工具调用的可读备份。", skipped };
   if (query !== undefined) {
-    if (typeof query !== "string" || !query || query.length > 512) return { error: "Invalid query" };
-    const hits = [];
-    const lines = record.text.split("\n");
-    for (let i = start - 1; i < Math.min(end ?? lines.length, lines.length); i++) {
-      const at = lines[i].indexOf(query);
-      if (at < 0) continue;
-      hits.push({ line: i + 1, text: lines[i].slice(Math.max(0, at - 60), at + 160) });
-      if (hits.length >= Math.min(positiveInteger(limit, 20), MAX_MATCHES)) break;
-    }
+    if (typeof query !== "string" || !query || query.length > MAX_QUERY_CHARS) return { error: "Invalid query" };
+    const hits = literalHits(record, query, Math.min(positiveInteger(limit, 20), MAX_MATCHES), start, end)
+      .map(({ preview, ...position }) => ({ ...position, text: preview }));
     onRead?.(record.toolCallId, hits.length && query.trim() ? source : undefined);
     return { ...recordInfo(record), hits };
   }
@@ -185,9 +225,10 @@ export function recallShadow(args, sessionId, root, options = {}) {
   }
 
   if (toolCallId !== undefined) return readTarget(args, sessionId, root, options.onRead);
+  if (args?.query !== undefined) return { error: "query requires toolCallId" };
   if (charOffset !== undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
   let matches;
-  if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
+  if (typeof pattern !== "string" || !pattern.length || pattern.length > MAX_QUERY_CHARS) return { error: `pattern 必须为 1–${MAX_QUERY_CHARS} 个字符。` };
   try {
     matches = matcher(pattern);
   } catch {
@@ -209,7 +250,7 @@ export function recallShadow(args, sessionId, root, options = {}) {
     let record;
     try {
       record = readShadowRecord(ref, sessionId);
-      if (record) record = renderArchive(record);
+      if (record) record = renderArchive(record, false, true);
     } catch (error) {
       skipped++;
       continue;
@@ -219,7 +260,7 @@ export function recallShadow(args, sessionId, root, options = {}) {
     scannedBytes += record.bytes;
     let found;
     try {
-      found = matches(record.text);
+      found = matches(record);
     } catch {
       return { error: "正则匹配超时。", hits, skipped };
     }
@@ -246,7 +287,8 @@ export function createRecallTool(onRead, canRead = () => true) {
       additionalProperties: false,
       properties: {
         toolCallId: string("Tool call ID, cut:id, ingress:id, fold:index, fold:id or fold:id:catalog. Optional #L1-L20."),
-        pattern: string("Case-sensitive text or /regex/flags. Use instead of toolCallId.", 200),
+        query: string("Literal text to find within toolCallId. matchColumn is zero-based UTF-16.", MAX_QUERY_CHARS),
+        pattern: string("Case-sensitive text or /regex/flags. Use instead of toolCallId.", MAX_QUERY_CHARS),
         charOffset: integer("Continuation position in the same line range. Pass nextCharOffset with the same offset and limit."),
         offset: integer("First line to retrieve, starting at 1."),
         limit: integer("Maximum lines for toolCallId, or maximum matches for pattern (default 20)."),

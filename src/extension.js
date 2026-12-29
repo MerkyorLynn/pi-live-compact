@@ -2,7 +2,7 @@ import { appendOnlyReason, sessionPaused, settings } from "./penro-route.js";
 import { PenroSessionController } from "./penro-session.js";
 import { offload } from "./penro-ingress.js";
 import { contextTool } from "./context-tool.mjs";
-import { applyShadowGate, estimateTokens, isCard, renderCut, resolveGuardUserSpans, resolveMaxRewriteRatio, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, isCard, isGenuineUserMessage, renderCut, resolveGuardUserSpans, resolveMaxRewriteRatio, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { clearUi, refreshUi, registerControls } from "./pi-ui.js";
 import { forkInfo, sessionIdOf } from "./pi-session.js";
 import { deferStaleThreshold, hasRoom, phantomLengthThreshold, reserveTokens } from "./pi-compaction.js";
@@ -103,7 +103,7 @@ function evaluate(event, ctx, items, state, log, isTurn, recallEnabled) {
   const startTokens = resolveStartTokens(usage.contextWindow);
   if (usage.tokens < startTokens) return { reason: "below_start", usage, startTokens };
   const compacted = projectionHasCompaction(event.context.contextEntries, items);
-  if (compacted && !items.some(({ message }) => message.role === "user")) {
+  if (compacted && !items.some(({ message }) => isGenuineUserMessage(message))) {
     return { reason: "compacted_no_user", usage, startTokens };
   }
   if (isTurn && state.skipAfterCompact) {
@@ -171,15 +171,18 @@ export default function piLiveCompact(pi) {
   function refresh(ctx) {
     refreshUi(ctx, state);
     const penro = state.penro;
-    if (state.owner || sessionPaused(state) || !penro?.foldPaused() || penro.pauseNotified) return;
+    if (state.owner || sessionPaused(state) || !penro) return;
+    const paused = penro.foldPaused();
+    if (paused ? penro.pauseNotified : !penro.stalled() || penro.stallNotified) return;
     try {
       if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function") return;
       // latest can retain an earlier measurement when Pi reports unknown usage.
-      const usage = ctx.getContextUsage?.();
-      if (!Number.isFinite(usage?.tokens) ||
-          usage.tokens < resolvePressureTokens(usage.contextWindow, resolveStartTokens(usage.contextWindow))) return;
-      ctx.ui.notify("L3 stage fold is temporarily paused under high context pressure. Run /compact manually if needed. Automatic compaction will take over if enabled.", "warning");
-      penro.pauseNotified = true;
+      if (!penro.underPressure(ctx.getContextUsage?.())) return;
+      const message = paused ? "L3 stage fold is temporarily paused under high context pressure."
+        : "Live Compact has made no progress for " + penro.idleTurns + " turns under high context pressure.";
+      ctx.ui.notify(message + " Run /compact manually if needed. Automatic compaction will take over if enabled.", "warning");
+      if (paused) penro.pauseNotified = true;
+      else penro.stallNotified = true;
     } catch (error) {
       log({ event: "pause_notice_failed", error: error?.code || error?.name || "unknown" });
     }
@@ -219,11 +222,10 @@ export default function piLiveCompact(pi) {
       log({ event: "ownership", owner: owner === "penro-loop" || state.unsafeFork ? owner : owner ? "billion" : "live_compact", reason: owner ?? "peer_absent" });
       if (owner) {
         clearUi(ctx?.ui, state);
-        state.penro?.invalidate();
         if (state.penro) {
+          state.penro.cancelPendingEdits();
+          state.penro.resetProgress();
           state.penro.prepared = undefined;
-          state.penro.proposed = undefined;
-          state.penro.receipts.clear();
         }
         state.pending = [];
         state.awaitLocalTurn = true;
@@ -340,6 +342,14 @@ export default function piLiveCompact(pi) {
       penro.onUserTurn();
       if (wasPaused) refresh(ctx);
     });
+    pi.on("message_start", ({ message }, ctx) => {
+      if (!isGenuineUserMessage(message)) return;
+      const { penro, owner } = current(ctx);
+      // The initial prompt was already handled by before_agent_start.
+      if (owner || sessionPaused(state) || !penro.paused) return;
+      penro.onUserTurn();
+      refresh(ctx);
+    });
     if (config.ingressOffload) pi.on("tool_result", (event, ctx) => {
       try {
         syncSession(ctx);
@@ -408,6 +418,7 @@ export default function piLiveCompact(pi) {
       if (!Array.isArray(event?.entries) || !Array.isArray(projection)
         || (isTurn && !Array.isArray(event.toolResultEntryIds))) {
         state.unsupported = true;
+        penro.resetProgress();
         log({ event: "unsupported_host", reason: "missing_boundary_fields", boundary: kind });
         return;
       }
@@ -424,6 +435,8 @@ export default function piLiveCompact(pi) {
         list.push(item.message);
       }
       if (isTurn && event.toolResultEntryIds.some((id) => !projection.some((entry) => (entry.sourceEntry?.id || entry.sourceId) === id))) {
+        penro.resetProgress();
+        penro.invalidate();
         log({ event: "shape_mismatch", reason: "tool_result_not_projected", boundary: kind });
         return;
       }
@@ -454,7 +467,8 @@ export default function piLiveCompact(pi) {
 
       if (isTurn) {
         if (turnSkipReason) {
-          state.penro?.invalidate();
+          penro.invalidate();
+          penro.resetProgress();
           log({ event: "turn", result: "skip", reason: turnSkipReason });
           return;
         }
@@ -462,6 +476,7 @@ export default function piLiveCompact(pi) {
         return;
       }
 
+      const hadNotice = penro.noticeDelivered;
       if (isTurn && hybrid) {
         const results = event.toolResults ?? event.toolResultEntryIds.flatMap(id => byId.get(id) ?? []);
         penro.observe(event.message, results, vaultDirectory(state.sessionId, state.shadowPath), event.messageEntryId);
@@ -469,12 +484,16 @@ export default function piLiveCompact(pi) {
       const guard = protectedReason(ctx, [...items.map(item => item.message), event.message]);
       state.appendOnly = guard || undefined;
       if (guard) {
-        penro?.invalidate();
+        penro.invalidate();
+        if (isTurn && (config.localCut || config.stageFold)) penro.trackProgress(ctx.getContextUsage?.(), hadNotice);
         log({ event: "append_only", reason: guard });
         return;
       }
       if (isTurn && penro?.intent) return penro.commit(event, items, state);
-      if (!config.localCut) return;
+      if (!config.localCut) {
+        if (isTurn && config.stageFold) penro.trackProgress(ctx.getContextUsage?.(), hadNotice);
+        return;
+      }
       const started = performance.now();
       const { reason, usage, startTokens, pressureTokens, guardUserSpans, candidates = 0, accepted = [],
         tails, tailTokens, netSaved, rewriteTokens, maxRewriteRatio } = evaluate(event, ctx, items, state, log, isTurn, recallEnabled);
@@ -484,7 +503,10 @@ export default function piLiveCompact(pi) {
         guardUserSpans: guardUserSpans ?? null, candidates, accepted: accepted.length, tailTokens, netSaved, rewriteTokens, maxRewriteRatio,
         elapsedMs: performance.now() - started,
       });
-      if (!accepted.length) return;
+      if (!accepted.length) {
+        if (isTurn) penro.trackProgress(usage, hadNotice);
+        return;
+      }
 
       for (const cut of accepted) {
         log({
@@ -494,8 +516,12 @@ export default function piLiveCompact(pi) {
       }
       if (penro) {
         penro.invalidateProjection();
-        penro.proposed = { cuts: accepted.map(({ targetId, cardText, tokens, cardTokens }) =>
-          ({ targetId, cardText, tokens, cardTokens })) };
+        // Wait for Pi's projection before counting a proposed turn as idle.
+        penro.proposed = {
+          turnUsage: isTurn && !hadNotice ? usage : undefined,
+          cuts: accepted.map(({ targetId, cardText, tokens, cardTokens }) =>
+            ({ targetId, cardText, tokens, cardTokens })),
+        };
       }
       state.pending = accepted.map((cut) => cut.targetId);
       return {
@@ -506,6 +532,8 @@ export default function piLiveCompact(pi) {
     } catch (error) {
       log({ event: "error", boundary: kind, error: error?.code || error?.name || "unknown" });
     } finally {
+      // Even unsupported or interrupted turn boundaries consume a queued fold.
+      if (kind === "turn" && state.penro?.intent) state.penro.invalidate();
       refresh(ctx);
     }
   }
