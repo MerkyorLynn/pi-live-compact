@@ -1,5 +1,9 @@
 # Pi Live Compact
 
+<p align="center">
+  <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
+</p>
+
 [中文](README.md) · v0.4.0 · Penro Loop v1.2.1
 
 **L3 is now the primary semantic engine. L2 is the lossless fallback under high pressure.** L1 archives long tool results on arrival. L3 invites the model to summarize completed stages. When space runs low, L2 can replace older results with cards that point back to the originals. Pi keeps the session history and handles native compaction.
@@ -112,14 +116,24 @@ Run `npm test` for the unit and integration suite. `npm run test:compat` checks 
 
 ## Benchmarks
 
+### v0.4.0 Native 1M Paper §4.2 Benchmark (`DeepSeek-V4.1-Flash` · K3.2 Flash Judge)
+
+Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window on Pi 1.7.0 + **DeepSeek-V4.1-Flash**; all four arms on LongDS-145 judged uniformly by **Kimi Code `K3.2 Flash` (`temp=1`)**; structured JSON in [`docs/benchmark-pi-v040-1m.json`](docs/benchmark-pi-v040-1m.json)):
+
+- **Multi-step SWE React-8 (metered `known_cloud`)**: new record **`98.88%`** continuous mean (`+16.62 pp` vs Stock `82.26%`, `+10.49 pp` vs `v0.3.4` `88.39%`; `S8` surged **`13.76% → 94.35%`**), total input **`186.67M → 174.01M (−6.8%)`**, peak context **`982.5K → 542.8K (−44.8%)`**, **`−41.0%` faster than `v0.3.4`**, and **`0`** native compactions.
+- **LongDS-145 (metered)**: **`L2=0 / L3=32 / 0 native compactions`**, peak **`983.6K → 605.5K (−38.4%)`**, **#1 KV cache hit `99.32%`**, uncached input **`2.17M` (`−48.8%` vs `v0.3.4`, lower than Stock)**, **`−28.3%` faster than `v0.3.4`**, **`63/145`** (`+14` over zero-cost `flat` arm `49/145`).
+- **Zero-cost `local/flat` mode (`rentCost: () => 0`)**: **`5/8` consecutive `100%` React-8 solves (`S4–S8`)**, `4,354.2s` (`−41%` vs `v0.3.4`), `L2=0`, `0` native compactions.
+
+![Pi Live Compact v0.4.0 Paper §4.2 native 1M benchmark](docs/benchmark-pi-v040-ds41flash-1m.png)
+
+<details>
+<summary>Earlier benchmarks · v0.3.4 (DS-V4.1-Flash 1M), v0.3.3 (model-a 1M &amp; 275K) and v0.3.0 (frontend/backend &amp; HY4 Flash 1M)</summary>
+
 The **v0.3.4** Paper §4.2 benchmark (`arXiv:2612.27532` Table 3) ran **306/306** native `1M` turns on Pi 1.7.0 + **DeepSeek-V4.1-Flash**:
 - **Multi-step SWE React-8**: strict binary pass rate jumped from **`0/8` to `4/8` (`+50.0 pp`)** (`100%` on S1–S4, `97.62%` on S5–S7, beating stock on all `8/8` stages), continuous mean **`82.26% → 88.39% (+6.13 pp)`**, total input **`-27.7%` (`-51.65M`)**, peak context **`982.5K → 385.1K (-60.8%)`**, and **`0`** native compactions (`1 → 0`).
 - **LongDS-145 & combined**: **`0`** native compactions (`1 → 0`), peak **`983.6K → 850.2K`** (`623K` after late L2+L3, `98.20%` KV), combined 306-turn input **`401.21M → 369.83M (-7.8%, -31.38M)`**. LongDS-145 accuracy was `79/145` vs stock `86/145` (`-4.83 pp`, with 5 of the 7-turn difference occurring in the first 33-turn `food` project before L2/L3 fired; `football` led stock `32/42` vs `28/42`).
 
 ![Pi Live Compact v0.3.4 Paper §4.2 native 1M benchmark](docs/benchmark-pi-v034-ds41flash-1m.png)
-
-<details>
-<summary>Earlier benchmarks · v0.3.3 (model-a 1M & 275K) and v0.3.0 (frontend/backend & HY4 Flash 1M)</summary>
 
 The **v0.3.3** Paper §4.2 benchmark (`arXiv:2612.27532` Table 3) covered 612 model-a runs across native `1M` and `275K` windows. LongDS-145 rose from `27.59%` to `49.66%` at `1M` (`+22.07 pp`, `+32` solved, `99.53%` KV, `0` native compactions) and from `37.24%` to `45.52%` at `275K` (`+8.28 pp`). See the [Chinese README](README.md) for test conditions, React-8 regressions, and earlier frontend and backend results.
 

@@ -1,0 +1,183 @@
+{
+  "updated_at": "2026-12-30T06:36:40+08:00",
+  "plugin_version": "0.4.0",
+  "model": "deepseek-v4.1-flash",
+  "track": "1m",
+  "contextWindow": 1000000,
+  "judge_model": "k32-flash",
+  "pricing_mode": "known_cloud_metered",
+  "arms": {
+    "pi-stock": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 0,
+        "cont_mean_pct": 82.26,
+        "per_stage_pct": [
+          91.9,
+          91.9,
+          91.43,
+          91.43,
+          94.29,
+          93.81,
+          89.54,
+          13.76
+        ],
+        "input_tokens": 186669451,
+        "cached_input_tokens": 184361600,
+        "uncached_input_tokens": 2307851,
+        "peak_input_tokens": 982513,
+        "kv_hit_pct": 98.76,
+        "wall_seconds": 5729.2,
+        "native_compactions": 1,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 85,
+        "input_tokens": 214537290,
+        "cached_input_tokens": 212221184,
+        "uncached_input_tokens": 2316106,
+        "peak_input_tokens": 983595,
+        "kv_hit_pct": 98.92,
+        "wall_seconds": 4334.4,
+        "native_compactions": 1,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0
+      }
+    },
+    "pi-live-0.3.4": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 4,
+        "cont_mean_pct": 88.39,
+        "per_stage_pct": [
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          97.62,
+          97.62,
+          97.62,
+          14.25
+        ],
+        "input_tokens": 135016208,
+        "cached_input_tokens": 130042240,
+        "uncached_input_tokens": 4973968,
+        "peak_input_tokens": 385106,
+        "kv_hit_pct": 96.32,
+        "wall_seconds": 7437.6,
+        "native_compactions": 0,
+        "L1": 161,
+        "L2": 89,
+        "L3": 14
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 75,
+        "input_tokens": 234809107,
+        "cached_input_tokens": 230575488,
+        "uncached_input_tokens": 4233619,
+        "peak_input_tokens": 850171,
+        "kv_hit_pct": 98.2,
+        "wall_seconds": 5433.5,
+        "native_compactions": 0,
+        "L1": 21,
+        "L2": 87,
+        "L3": 40
+      }
+    },
+    "pi-live-0.4.0-flat": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 5,
+        "cont_mean_pct": 68.81,
+        "per_stage_pct": [
+          0.0,
+          0.0,
+          50.48,
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          100.0
+        ],
+        "input_tokens": 219414610,
+        "cached_input_tokens": 217589376,
+        "uncached_input_tokens": 1825234,
+        "peak_input_tokens": 970601,
+        "kv_hit_pct": 99.17,
+        "wall_seconds": 4354.2,
+        "native_compactions": 0,
+        "L1": 65,
+        "L2": 0,
+        "L3": 7
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 49,
+        "input_tokens": 323039552,
+        "cached_input_tokens": 320071424,
+        "uncached_input_tokens": 2968128,
+        "peak_input_tokens": 975962,
+        "kv_hit_pct": 99.08,
+        "wall_seconds": 3613.4,
+        "native_compactions": 0,
+        "L1": 22,
+        "L2": 0,
+        "L3": 16
+      }
+    },
+    "pi-live-0.4.0-metered": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 2,
+        "cont_mean_pct": 98.88,
+        "per_stage_pct": [
+          100.0,
+          100.0,
+          99.52,
+          99.52,
+          99.52,
+          99.05,
+          99.05,
+          94.35
+        ],
+        "input_tokens": 174005220,
+        "cached_input_tokens": 171170688,
+        "uncached_input_tokens": 2834532,
+        "peak_input_tokens": 542831,
+        "kv_hit_pct": 98.37,
+        "wall_seconds": 4389.9,
+        "native_compactions": 0,
+        "L1": 139,
+        "L2": 71,
+        "L3": 8
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 63,
+        "input_tokens": 321087021,
+        "cached_input_tokens": 318917760,
+        "uncached_input_tokens": 2169261,
+        "peak_input_tokens": 605548,
+        "kv_hit_pct": 99.32,
+        "wall_seconds": 3897.1,
+        "native_compactions": 0,
+        "L1": 21,
+        "L2": 0,
+        "L3": 32
+      }
+    }
+  }
+}
