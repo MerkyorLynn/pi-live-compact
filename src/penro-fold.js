@@ -2,7 +2,7 @@
 // Pi owns the log. Only return native drafts at a completed boundary.
 import { randomUUID } from "node:crypto";
 import { checkpoint, checkpointId, checkpointMinima, checkpointMinimum, directoryText } from "./penro-directory.js";
-import { estimateTokens, isGenuineUserMessage, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
+import { estimateTokens, IMAGE_TOKENS, isGenuineUserMessage, safeSliceStart, textOf, tokenQuarters } from "./plan.mjs";
 import { deletionBoundaryError, fidelityContract, inventoryContext, MAX_ECON_FOLD_CHANGES, safeFoldGroups } from "./penro-policy.js";
 import { RECALL_MAX_BYTES, rememberOriginal, sha256 } from "./shadow.mjs";
 
@@ -294,8 +294,14 @@ function anchorGroup({ sourceId, message }) {
 }
 
 export function foldMessageTokens({ content }) {
-  return estimateTokens(typeof content === "string" ? content :
-    (content ?? []).map(b => b.type === "text" ? b.text : JSON.stringify(b)).join("\n"));
+  if (typeof content === "string") return estimateTokens(content);
+  let images = 0;
+  const parts = [];
+  for (const b of content ?? []) {
+    if (b?.type === "image") images++;
+    else parts.push(b?.type === "text" ? b.text : JSON.stringify(b));
+  }
+  return images * IMAGE_TOKENS + estimateTokens(parts.join("\n"));
 }
 
 export function groupsOf(items, log) {

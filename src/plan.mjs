@@ -3,6 +3,8 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { brakingBounds } from "./penro-estimators.js";
 import { RECALL_MAX_BYTES } from "./shadow.mjs";
 
+// Pi charges 4,800 characters per retained image.
+export const IMAGE_TOKENS = 1200;
 export const CHUNK_MIN = 1000;
 export const POINTER_TOKENS = 32000;
 export const URGENT_TOKENS = 48000;

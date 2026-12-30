@@ -1,3 +1,4 @@
+import "./isolate-env.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

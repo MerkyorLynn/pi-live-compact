@@ -6,7 +6,9 @@
 
 [English](README.en.md)
 
-**v0.4.0 · L3 成为主语义引擎，L2 转为高压时的无损兜底。** Pi Live Compact 通过 Pi 原生 `context_edit` 和 `usage` 回调管理上下文。L1 在工具结果入库前归档长文本，L3 邀请模型总结已完成的阶段，L2 在压力升高时把旧工具结果收为可取回原文的卡片。
+**v0.4.1** · L3 按每张图片 1,200 token 估算，避免截图误触发紧急折叠。`auto` 可识别本地代理上明确标价的付费模型。测试默认写入临时日志。
+
+**L3 成为主语义引擎，L2 转为高压时的无损兜底。** Pi Live Compact 通过 Pi 原生 `context_edit` 和 `usage` 回调管理上下文。L1 在工具结果入库前归档长文本，L3 邀请模型总结已完成的阶段，L2 在压力升高时把旧工具结果收为可取回原文的卡片。
 
 - **全面对齐 Penro Loop v1.2.1**。`latest` 跨轮累计 `archiveMisses`，归档重访越多，折叠越谨慎。`resolvePiReserveTokens` 优先使用 Pi 的实时 `compaction` 设置，只有在实时设置不可用时才从磁盘读取并合并 `modelOverrides`。持久化会话在 `/reload` 后从 `counters.json`（上限 64 KiB）恢复累计值。`live_compact_context` 统一按读写方向校验参数，防止混用 `queries` 和 `changes`。
 - **L3 优先，L2 自适应启动**。混合模式根据可用窗口和 L3 状态设定起切线。低压时默认保护最近 2 个用户回合。单调保留规则修复了 48K 起切时的反转，压力上升不会让可剪裁的历史反而变少。L2 ↔ L3 双向冷却，常规剪裁为 L3 让路，让模型看到完整原文再总结。
@@ -176,7 +178,7 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **model-a
 | 项目 | 宿主 | 版本 | 安装方式 |
 | --- | --- | --- | --- |
 | [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
-| **pi-live-compact**（本仓库） | Pi (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.0` | `pi install npm:pi-live-compact` |
+| **pi-live-compact**（本仓库） | Pi (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.1` | `pi install npm:pi-live-compact` |
 | codex-live-compact | Codex | `v0.3.0` | — |
 | agy-live-compact | Antigravity | `v0.3.0` | — |
 
@@ -190,9 +192,9 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **model-a
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **Pi 采用 20 题单臂连续持久化会话**、**DSH 采用每题独立会话串行**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 
 
-## v0.4.0 计费模式与折叠条件
+## 计费模式与折叠条件
 
-`PI_LIVE_COMPACT_BILLING_MODE` 默认为 `auto`。零价卡、本地提供商和本地端点自动使用 `local`。经过本地代理访问付费服务时可设为 `metered`。包月服务可设为 `flat`。`local` 和 `flat` 用相对计算权重 `[10, 1, 25]` 评估 L1，所有预设都保留窗口紧急折叠，关闭按价格或累计成本触发的 L3。只有 L3 停用、暂停或不可用时，才在制动区间内启用 L2 兜底。
+`PI_LIVE_COMPACT_BILLING_MODE` 默认为 `auto`。零价卡、本地提供商和本地引擎始终按 `local` 处理。回环或内网代理上的模型若有明确的正价报价或费率，则按 `known_cloud` 计费，否则使用 `local`。代理未提供价格时，可用 `metered` 强制按量计费。包月服务可设为 `flat`。`local` 和 `flat` 用相对计算权重 `[10, 1, 25]` 评估 L1，所有预设都保留窗口紧急折叠，关闭按价格或累计成本触发的 L3。只有 L3 停用、暂停或不可用时，才在制动区间内启用 L2 兜底。
 
 未列入内置目录的云模型优先使用宿主报价，缺失时使用 `[1, 0.05, 5]`。输入收费但缓存读取价为零时，按目录比例或输入价的 5% 估算。`latest` 与 `experimental` 默认对未列出模型采用 λ=2。只统计输入不少于 4,096 token 的请求，连续 3 次未命中缓存时升至 3。符合条件的请求命中缓存或切换模型路线时，连续计数清零，λ 恢复为 2。
 

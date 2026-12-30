@@ -104,22 +104,37 @@ localAddresses.addAddress("::1", "ipv6");
 localAddresses.addSubnet("fc00::", 7, "ipv6");
 localAddresses.addSubnet("fe80::", 10, "ipv6");
 
-export function isLocalEndpointUrl(baseUrl) {
-  if (typeof baseUrl !== "string" || !baseUrl.trim()) return false;
-  const raw = baseUrl.trim();
-  if (/^(unix|socket):/i.test(raw)) return true;
+function endpointHost(baseUrl) {
+  const raw = typeof baseUrl === "string" ? baseUrl.trim() : "";
+  if (!raw) return "";
   const url = URL.parse(raw.includes("://") ? raw : "http://" + raw);
-  if (!url) return false;
-  const host = url.hostname.toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "");
-  if (isLocalProviderId(host) || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  return url?.hostname.toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "") ?? "";
+}
+
+function isLocalEngineEndpoint(baseUrl, host = endpointHost(baseUrl)) {
+  return /^\s*(unix|socket):/i.test(baseUrl) || isLocalProviderId(host);
+}
+
+export function isLocalEndpointUrl(baseUrl) {
+  const host = endpointHost(baseUrl);
+  if (isLocalEngineEndpoint(baseUrl, host) || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
   const family = isIP(host);
   return family !== 0 && localAddresses.check(host, family === 6 ? "ipv6" : "ipv4");
 }
 
+function hasExplicitPositivePrice(cost, explicitRates) {
+  const positive = n => Number.isFinite(n) && n > 0;
+  return [cost?.input, cost?.output, cost?.cacheRead, cost?.cacheWrite].some(positive) || explicitRates?.some(positive);
+}
+
 export function resolveBillingRegime({ provider, model, baseUrl, cost, explicitRates, billingMode = "auto" }) {
   if (billingMode === "local" || billingMode === "flat") return billingMode;
-  if (billingMode !== "metered" &&
-      (isZeroCostCard(cost) || isLocalProviderId(provider) || isLocalEndpointUrl(baseUrl))) return "local";
+  if (billingMode !== "metered") {
+    if (isZeroCostCard(cost) || isLocalProviderId(provider)) return "local";
+    if (isLocalEndpointUrl(baseUrl)) {
+      return hasExplicitPositivePrice(cost, explicitRates) && !isLocalEngineEndpoint(baseUrl) ? "known_cloud" : "local";
+    }
+  }
   return explicitRates || catalogCard(model) ? "known_cloud" : "unlisted_cloud";
 }
 

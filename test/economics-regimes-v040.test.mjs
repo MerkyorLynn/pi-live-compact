@@ -1,3 +1,4 @@
+import "./isolate-env.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { contextTool, snapshotChangeInputs } from "../src/context-tool.mjs";
 import piLiveCompact from "../src/extension.js";
-import { foldDrafts, groupFingerprint, groupsOf, makeGrant, planFold } from "../src/penro-fold.js";
+import { foldDrafts, foldMessageTokens, groupFingerprint, groupsOf, makeGrant, planFold } from "../src/penro-fold.js";
 import {
   computeBashIngressThreshold, computeFixedCompactionCost, computeReworkCost,
   economicOccupancyFloor, minEconomicRelief, PolicyController, resolveModelConservatism,
@@ -123,13 +124,49 @@ test("public cards, zero tariffs, private addresses and explicit billing overrid
   assert.equal(resolveBillingRegime({ billingMode: "flat", model: "gpt-5.4" }), "flat");
 });
 
-test("automatic local signals override explicit tariffs independently, only metered restores the cliff", () => {
+const screenshot = size => ({ type: "image", mimeType: "image/png", data: "A".repeat(size) });
+
+test("#14 L3 charges 1200 tokens per image regardless of Base64 length", () => {
+  for (const size of [8, 400000, 1200000]) assert.equal(foldMessageTokens({ content: [screenshot(size)] }), 1200);
+  assert.equal(foldMessageTokens({ content: [...text("test"), screenshot(8)] }), 1201);
+  assert.equal(foldMessageTokens({ content: [screenshot(8), screenshot(400000)] }), 2400);
+});
+
+test("#14 six screenshots at 130K of 272K do not trigger an urgent notice during cooldown", () => {
+  const c = new PenroSessionController(settings({}), () => {}).configure({
+    model: { id: "gateway", contextWindow: 272000 }, getContextUsage: () => ({ tokens: 130000 }),
+  });
+  c.noticeCooldown = c.steps + 1;
+  const items = [...round("old"), user("now")];
+  for (let i = 0; i < 6; i++) {
+    const [request, result] = round("screen" + i);
+    result.message.content = [screenshot(400000)];
+    items.push(request, result);
+  }
+  assert.equal(c.notice(items), undefined);
+});
+
+test("#15 auto billing distinguishes models on the same loopback proxy", () => {
+  const proxy = { provider: "gateway", baseUrl: "http://127.0.0.1:3425/v1", billingMode: "auto" };
+  const cost = { input: 1, cacheRead: 0.1, output: 2 };
+  assert.equal(resolveBillingRegime({ ...proxy, model: "deepseek-v4.1-flash", cost }), "known_cloud");
+  assert.equal(resolveBillingRegime({ ...proxy, model: "Qwen4" }), "local");
+  assert.equal(resolveBillingRegime({ ...proxy, model: "deepseek-v4.1-flash", cost: zero }), "local");
+  for (const host of ["localhost", "192.168.2.1", "10.0.0.1"]) {
+    const baseUrl = "http://" + host + "/v1";
+    assert.equal(resolveBillingRegime({ baseUrl, cost }), "known_cloud");
+    assert.equal(resolveBillingRegime({ baseUrl, explicitRates: [1, 0.5, 1] }), "known_cloud");
+    assert.equal(resolveBillingRegime({ baseUrl, model: "gpt-5.4" }), "local");
+  }
+});
+
+test("hard local signals override explicit tariffs independently, only metered restores the cliff", () => {
   const priceRates = [1, 0.5, 1];
   const items = [{ sourceId: "old", message: { role: "assistant", content: text("w".repeat(80000)) } }, user("next")];
   assert.equal(resolvePriceRates("gpt-5.4", priceRates, zero), LOCAL_COMPUTE_RATES);
   for (const signal of [
     { cost: { input: 0, cacheRead: 0, output: 0 } }, { provider: "ollama" },
-    { baseUrl: "http://127.0.0.1:8080" }, { baseURL: "http://192.168.2.1/v1" },
+    { baseUrl: "unix:/tmp/p" }, { baseURL: "socket://service" },
     { baseUrl: "http://ollama:11434/v1" }, { baseUrl: "http://vllm:8000" }, { baseUrl: "lmstudio:1234/v1" },
   ]) {
     const ctx = { model: { id: "gpt-5.4", contextWindow: 500000, ...signal }, getContextUsage: () => ({ tokens: 271000 }) };
@@ -830,7 +867,12 @@ test("counter cache rejects unsafe files, inconsistent totals and another sessio
   rmSync(path);
   const target = join(root, "other");
   writeFileSync(target, data);
-  symlinkSync(target, path);
+  try {
+    symlinkSync(target, path);
+  } catch (e) {
+    if (e.code === "EPERM" && process.platform === "win32") return t.skip("Creating symlinks requires permission");
+    throw e;
+  }
   assert.equal(loadCounters("id", root), undefined);
   assert.ok(saveCounters("id", root, { ...value, native: 5 }));
   assert.equal(readFileSync(target, "utf8"), data);

@@ -2,7 +2,7 @@ import { appendOnlyReason, sessionPaused, settings } from "./penro-route.js";
 import { PenroSessionController } from "./penro-session.js";
 import { offload } from "./penro-ingress.js";
 import { contextTool } from "./context-tool.mjs";
-import { applyShadowGate, estimateTokens, isCard, isGenuineUserMessage, renderCut, resolveGuardUserSpans, resolveMaxRewriteRatio, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
+import { applyShadowGate, estimateTokens, IMAGE_TOKENS, isCard, isGenuineUserMessage, renderCut, resolveGuardUserSpans, resolveMaxRewriteRatio, resolvePressureTokens, resolveRequireBackup, resolveStartTokens, safeSliceStart, selectCuts, textOf } from "./plan.mjs";
 import { clearUi, refreshUi, registerControls } from "./pi-ui.js";
 import { forkInfo, sessionIdOf } from "./pi-session.js";
 import { deferStaleThreshold, hasRoom, phantomLengthThreshold, reserveTokens } from "./pi-compaction.js";
@@ -28,9 +28,7 @@ function projectionHasCompaction(entries, items) {
     || items.some(({ message }) => message.role === "compactionSummary" || message.role === "branchSummary");
 }
 
-// Pi converts non-chat entries to user messages. Include their framing and
-// charge the same 4,800 characters per retained image as Pi's estimator.
-const IMAGE_TOKENS = 1200;
+// Include the framing Pi adds when converting non-chat entries to user messages.
 function messageTokens(message) {
   const text = value => typeof value === "string" ? estimateTokens(value) : Infinity;
   try {

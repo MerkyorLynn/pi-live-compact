@@ -4,7 +4,9 @@
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
 </p>
 
-[中文](README.md) · v0.4.0 · Penro Loop v1.2.1
+[中文](README.md) · Penro Loop v1.2.1
+
+**v0.4.1** · L3 counts 1,200 tokens per image so Base64 length no longer triggers urgent folds. Automatic billing recognizes explicitly priced models behind local proxies. Tests use temporary logs by default.
 
 **L3 is now the primary semantic engine. L2 is the lossless fallback under high pressure.** L1 archives long tool results on arrival. L3 invites the model to summarize completed stages. When space runs low, L2 can replace older results with cards that point back to the originals. Pi keeps the session history and handles native compaction.
 
@@ -25,7 +27,7 @@ pi install npm:pi-live-compact
 | Project | Host | Version | Install |
 | --- | --- | --- | --- |
 | [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
-| **pi-live-compact** | Pi | `v0.4.0` | `pi install npm:pi-live-compact` |
+| **pi-live-compact** | Pi | `v0.4.1` | `pi install npm:pi-live-compact` |
 | codex-live-compact | Codex | `v0.3.0` | — |
 | agy-live-compact | Antigravity | `v0.3.0` | — |
 
@@ -55,9 +57,9 @@ PI_LIVE_COMPACT_STATUS=0 pi
 
 Persisted sessions remember explicit status bar and panel choices alongside the preset, enablement and freeze state in the private shadow directory. In-memory sessions keep these choices until the session ends. Forks have independent settings and archives.
 
-## Billing modes and fold thresholds in v0.4.0
+## Billing modes and fold thresholds
 
-`PI_LIVE_COMPACT_BILLING_MODE` defaults to `auto`. A zero cost card, a local provider ID or a local endpoint selects `local`. Use `metered` for a paid cloud service behind a local proxy. Use `flat` for a subscription with no marginal token charge. Both `local` and `flat` keep L1 offloads and urgent L3 folds active across all presets. They use `[10, 1, 25]` as relative L1 weights and skip routine and price-cliff folds. L2 can step in only inside the braking band when L3 is disabled, paused or unavailable.
+`PI_LIVE_COMPACT_BILLING_MODE` defaults to `auto`. Zero-cost cards, local provider IDs and local engines select `local`. On a loopback or private proxy, an explicit positive price or rate selects `known_cloud`. Unpriced models stay `local`. Use `metered` to force metered billing when a proxy omits prices. Use `flat` for a subscription with no marginal token charge. Both `local` and `flat` keep L1 offloads and urgent L3 folds active across all presets. They use `[10, 1, 25]` as relative L1 weights and skip routine and price-cliff folds. L2 can step in only inside the braking band when L3 is disabled, paused or unavailable.
 
 Unlisted cloud models use the host tariff when available and `[1, 0.05, 5]` otherwise. For positive input costs with a zero cache-read price, the policy estimates the cache rate from the catalog ratio or 5% of the input rate. In automatic mode, `latest` and `experimental` start unlisted models at λ=2. Among requests with at least 4,096 input tokens, three consecutive requests without cache reads raise λ to 3. A cache hit on a qualifying request or a route change resets the streak and returns λ to 2.
 
