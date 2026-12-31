@@ -8,7 +8,7 @@ import piLiveCompact from "../src/extension.js";
 import { CARD_HEADER, estimateTokens, resolveMaxRewriteRatio, textOf, tokenQuarters } from "../src/plan.mjs";
 import { appendOnlyReason, settings } from "../src/penro-route.js";
 import { checkpointMinima, checkpointMinimum, directory, directoryText } from "../src/penro-directory.js";
-import { foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork } from "../src/penro-fold.js";
+import { foldDrafts, groupsOf, makeGrant, planFold, planUrgentWork, soloCall } from "../src/penro-fold.js";
 import { deletionBoundaryError, inventoryContext, PolicyController } from "../src/penro-policy.js";
 import { PAUSED, PenroSessionController } from "../src/penro-session.js";
 import { jsonArraySamples, jsonPreview } from "../src/penro-structure-view.js";
@@ -3771,6 +3771,58 @@ for (const role of ["system", "custom"]) {
     assert.deepEqual(drafts.map(d => d.targetId), ["a", "resa", "c", "resc"]);
   });
 }
+
+for (const stopReason of ["aborted", "error"]) {
+  for (const name of ["bash", toolName]) {
+    for (const turn of ["earlier", "same"]) {
+      test(`L3 folds around a dropped ${stopReason} ${name} call in the ${turn} user turn`, async t => {
+        const f = setup(t, { LOCAL_CUT: "0" });
+        f.user("first");
+        // The first block alone must not satisfy the urgent relief target.
+        f.round("before", text("a".repeat(6000)));
+        f.assistant("partial", [call("partial", name)], { stopReason });
+        const [partial] = groupsOf([{ sourceId: "partial", message: f.entries.at(-1).messages[0] }]);
+        assert.equal(partial.complete, false);
+        f.round("after");
+        if (turn === "earlier") f.user("next");
+        else f.round("tail"); // Keep recent work protected in the active turn.
+
+        const notice = f.notice();
+        assert.match(notice, /rbefore \(/);
+        assert.match(notice, /rafter \(/);
+        assert.doesNotMatch(notice, /rpartial/);
+        const { drafts } = await submit(f, [
+          { start_id: "rbefore", text: "First step complete." },
+          { start_id: "rafter", text: "Second step complete." },
+        ]);
+        assert.deepEqual(drafts.map(d => d.targetId), ["before", "resbefore", "after", "resafter"]);
+        assert.match(textOf(drafts[0].replacement.content), /^First step complete\./);
+        assert.match(textOf(drafts[2].replacement.content), /^Second step complete\./);
+      });
+    }
+  }
+
+  test(`a dropped ${stopReason} fold is incomplete and cannot run or consume a result`, () => {
+    const partial = { sourceId: "partial", message: { role: "assistant", stopReason, content: [call("p", toolName)] } };
+    const result = { sourceId: "result", message: { role: "toolResult", toolCallId: "p", toolName, content: text("ok") } };
+    const groups = groupsOf([partial, result]);
+    assert.deepEqual(groups.map(g => g.ids), [["partial"], ["result"]]);
+    assert.equal(groups[0].complete, false);
+    assert.equal(groups[0].maintenance, false);
+    assert.throws(() => soloCall(groups.slice(0, 1), "p"), /Fold must be called alone/);
+  });
+}
+
+test("a live sibling still pending at a dropped assistant blocks a solo fold even with a late result", () => {
+  const groups = groupsOf([
+    { sourceId: "live", message: { role: "assistant", content: [call("a"), call("b")] } },
+    { sourceId: "resa", message: { role: "toolResult", toolCallId: "a", toolName: "bash", content: text("ok") } },
+    { sourceId: "partial", message: { role: "assistant", stopReason: "aborted", content: [call("p")] } },
+    { sourceId: "resb", message: { role: "toolResult", toolCallId: "b", toolName: "bash", content: text("late") } },
+    { sourceId: "tool", message: { role: "assistant", content: [call("tool", toolName)] } },
+  ]);
+  assert.throws(() => soloCall(groups, "tool"), /Fold must be called alone/);
+});
 
 test("a result with the wrong tool name cannot release an interrupted call", async t => {
   const f = setup(t, { LOCAL_CUT: "0" });

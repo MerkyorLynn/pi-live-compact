@@ -8,6 +8,8 @@ import { RECALL_MAX_BYTES, rememberOriginal, sha256 } from "./shadow.mjs";
 
 const calls = m => m?.role === "assistant" && Array.isArray(m.content)
   ? m.content.filter(b => b.type === "toolCall") : [];
+const isDroppedAssistant = m =>
+  m?.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error");
 const minimumSaving = tokens => Math.max(256, Math.ceil(tokens * 0.01));
 function cue(text) {
   // Usually the first 128 characters already supply the entire title.
@@ -315,12 +317,13 @@ export function groupsOf(items, log) {
     const anchors = [];
     const ids = [sourceId];
     const messages = [message];
-    const tools = calls(message);
+    const dropped = isDroppedAssistant(message);
+    const tools = dropped ? [] : calls(message);
     const maintenance = tools.length > 0 && tools.every(c => c.name === "live_compact_context");
     const pending = new Map(tools.map(c => [c.id, c.name]));
     let complete = message.role === "assistant" && Array.isArray(message.content)
-      && pending.size === tools.length && !["aborted", "error", "length"].includes(message.stopReason);
-    if (message.role === "assistant") {
+      && pending.size === tools.length && !dropped && message.stopReason !== "length";
+    if (message.role === "assistant" && !dropped) {
       while (items[i + 1]) {
         if (pending.size && isAnchor(items[i + 1])) {
           anchors.push(anchorGroup(items[++i]));
@@ -368,6 +371,7 @@ function hasUnpairedCalls(groups) {
         if (!toolCallId || pending.get(toolCallId) !== toolName || !pending.delete(toolCallId)) return true;
       } else if (message.role === "assistant") {
         if (pending.size) return true;
+        if (isDroppedAssistant(message)) continue;
         for (const { id, name } of calls(message)) {
           if (!id || !name || pending.has(id)) return true;
           pending.set(id, name);
@@ -381,7 +385,8 @@ function hasUnpairedCalls(groups) {
 
 export function soloCall(groups, callId, completed = false) {
   const group = groups.at(-1);
-  const outer = calls(group?.messages[0]);
+  const head = group?.messages[0];
+  const outer = isDroppedAssistant(head) ? [] : calls(head);
   if (!callId || outer.length !== 1 || outer[0].id !== callId || outer[0].name !== "live_compact_context" ||
       group.messages.length !== (completed ? 2 : 1) ||
       (completed && (!group.complete || group.messages[1].isError)) ||
