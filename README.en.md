@@ -14,6 +14,16 @@
 - **L3 gets the full context before routine L2 cuts.** The adaptive hybrid start threshold tracks the usable window and L3 availability. By default, L2 protects the last two user turns below 75% usage. Monotonic retention fixes the 48K reversal, so rising pressure no longer makes fewer rounds eligible. A mutual L2 ↔ L3 cooldown keeps routine cuts from trimming the material L3 is about to summarize.
 - **Local, zero-cost and flat-rate models accrue no phantom cloud rent.** Select the billing mode with `PI_LIVE_COMPACT_BILLING_MODE` and cap the window with `PI_LIVE_COMPACT_USABLE_WINDOW`. Both `local` and `flat` use `rentCost: () => 0` and weight L1 work with `LOCAL_COMPUTE_RATES = [10, 1, 25]`. Only window pressure triggers a fold, avoiding premature cache prefix breaks that can hurt time to first token (TTFT) and accuracy.
 
+## v0.4.0 Native 1M Paper §4.2 Benchmark (`Penro Loop v1.2.1` · `DeepSeek-V4.1-Flash` · K3.2 Flash Judge)
+
+Aligned with **`arXiv:2612.27532` §4.2 Table 3**, Pi 1.7.0 + **DeepSeek-V4.1-Flash** (native `1,000K` window) completed all four same-window arms (`React-8` verified by official Playwright + Vitest; all 4 `LongDS-145` arms judged uniformly by **Kimi Code `K3.2 Flash` (`temp=1`)**; raw structured JSON in [`docs/benchmark-pi-v040-1m.json`](docs/benchmark-pi-v040-1m.json)):
+
+- **Multi-step SWE `React-8` (`known_cloud` metered) hits record `98.88%` mean**: continuous mean rose from **`82.26% → 98.88% (+16.62 pp vs Stock, +10.49 pp vs v0.3.4)`** (`S1–S7` all `99%–100%`, final stage **`S8 13.76% → 94.35% (+80.6 pp)`**), total input **`186.67M → 174.01M (−6.8%)`**, peak **`982.5K → 542.8K (−44.8%)`**, **`−41.0%` faster than `v0.3.4`** (`−23.4%` vs Stock), and **`0`** native compactions.
+- **`LongDS-145` (`known_cloud`) #1 KV `99.32%` + `L2=0` / `0` native compactions**: `L1=21 / L2=0 / L3=32`, peak **`983.6K → 605.5K (−38.4%)`**, uncached input **`2.17M` (`−48.8%` vs `v0.3.4`, below Stock)**, **`−28.3%` faster than `v0.3.4`**, scoring **`63/145`** (`+14` vs `flat` `49/145`, `movies 2 → 13/34`).
+- **Zero-cost `local/flat` mode (`rentCost: () => 0`)**: consecutive **`5/8` strict `100%` solves (`S4–S8`)** on `React-8`, `4,354.2s` (`−41%` vs `v0.3.4`), `L2=0`, **`0`** native compactions.
+
+![Pi Live Compact v0.4.0 Native 1M Paper §4.2 Benchmark](docs/benchmark-pi-v040-ds41flash-1m.png)
+
 ## Install
 
 Use Node.js 22.19 or newer and `@earendil-works/pi-coding-agent` `^1.5.2`.
@@ -26,10 +36,10 @@ pi install npm:pi-live-compact
 
 | Project | Host | Version | Install |
 | --- | --- | --- | --- |
-| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
+| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.1` | `dsh plugin --profile web add dsh-live-compact` |
 | **pi-live-compact** | Pi | `v0.4.1` | `pi install npm:pi-live-compact` |
-| codex-live-compact | Codex | `v0.3.0` | — |
-| agy-live-compact | Antigravity | `v0.3.0` | — |
+| [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) | Codex | `v0.3.1` | `npx codex-live-compact install` |
+| [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact) | Antigravity | `v0.3.1` | `npx agy-live-compact install` |
 
 ## Control the display
 
