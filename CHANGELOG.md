@@ -1,3 +1,7 @@
+## 0.4.2 (2027-01-01)
+
+- **P0** 修复 L3 折叠在流式回复中断（Esc/Ctrl-C、回合超时）或出错后失效的问题。只要一条助手消息（`stopReason: "aborted"` 或 `"error"`）含未执行的 `toolCall`，`soloCall()` 就会拒绝该会话后续所有单独的 `live_compact_context fold` 调用，报错 `Fold must be called alone`。现在配对检查跳过这些消息，并保留 `complete: false`，避免 Pi 的 `transformMessages` 移除折叠检查点。
+
 ## 0.4.1 (2026-12-30)
 
 - **#14** L3 每张图片固定估算为 1,200 token，避免 Base64 长度导致冷却期间误触发紧急折叠。

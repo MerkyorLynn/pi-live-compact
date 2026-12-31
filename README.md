@@ -6,7 +6,7 @@
 
 [English](README.en.md)
 
-**v0.4.1** · L3 按每张图片 1,200 token 估算，避免截图误触发紧急折叠。`auto` 可识别本地代理上明确标价的付费模型。测试默认写入临时日志。
+**v0.4.2 · P0 热修复（2027-01-01）** 取消流式回复（Esc/Ctrl-C）、回合超时或出错时，Pi 可能留下带有未执行 `toolCall` 的助手消息（`stopReason: "aborted"` 或 `"error"`）。此前，`soloCall()` 会因此拒绝该会话中此后所有单独的 `live_compact_context fold` 调用，报错 `Fold must be called alone`。现在配对检查会跳过这些消息，且它们仍为 `complete: false`，避免 Pi 的 `transformMessages` 连同消息一起移除折叠检查点。
 
 **L3 成为主语义引擎，L2 转为高压时的无损兜底。** Pi Live Compact 通过 Pi 原生 `context_edit` 和 `usage` 回调管理上下文。L1 在工具结果入库前归档长文本，L3 邀请模型总结已完成的阶段，L2 在压力升高时把旧工具结果收为可取回原文的卡片。
 
@@ -178,7 +178,7 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **model-a
 | 项目 | 宿主 | 版本 | 安装方式 |
 | --- | --- | --- | --- |
 | [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
-| **pi-live-compact**（本仓库） | Pi (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.1` | `pi install npm:pi-live-compact` |
+| **pi-live-compact**（本仓库） | Pi (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.2` | `pi install npm:pi-live-compact` |
 | codex-live-compact | Codex | `v0.3.0` | — |
 | agy-live-compact | Antigravity | `v0.3.0` | — |
 
