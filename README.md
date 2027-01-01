@@ -16,18 +16,24 @@
 
 扩展不自行调用模型。模型接受折叠邀请会消耗正常的输出和后续请求额度。Pi 仍负责原生窗口压缩。
 
-## v0.4.0 论文 §4.2 原生 1M 全量实测（Penro Loop v1.2.1 新架构 · DeepSeek-V4.1-Flash · K3.2 Flash 终判）
+## v0.4.2 论文 §4.2 原生 1M 全量实测（Penro Loop v1.2.1 + P0 修复 · DeepSeek-V4.1-Flash · K3.2 Flash 终判）
 
-对齐 **`arXiv:2612.27532` §4.2 Table 3**，Pi 1.7.0 + **DeepSeek-V4.1-Flash**（原生 `1,000K` 窗口）完成四组全量同窗实测（`React-8` 官方 Playwright + Vitest 核验；`LongDS-145` 全部 4 组统一由 **Kimi Code `K3.2 Flash` (`temp=1`)** 同口径 XML 终判；原始结构化数据见 [`docs/benchmark-pi-v040-1m.json`](docs/benchmark-pi-v040-1m.json)）：
+对齐 **`arXiv:2612.27532` §4.2 Table 3**，Pi 1.7.0 + **DeepSeek-V4.1-Flash**（原生 `1,000K` 窗口、实价计量 `known_cloud`）完成「Stock 原版 vs `v0.4.2`」同窗配对全量实测（`React-8` 官方 Playwright + Vitest 核验；`LongDS-145` 统一由 **Kimi Code `K3.2 Flash` (`temp=1`)** 同口径 XML 终判；原始结构化数据见 [`docs/benchmark-pi-v042-1m.json`](docs/benchmark-pi-v042-1m.json)）：
 
-- **Multi-step SWE React-8（实价计量 `known_cloud`）创 `98.88%` 历史新高**：8 阶连续均分 **`82.26% → 98.88%（较原版 +16.62 pp，较 v0.3.4 +10.49 pp）`**，`S1–S7` 全部 `99%–100%`、终局 **`S8 13.76% → 94.35%（+80.6 pp）`** 彻底消除衰减；总输入 **`186.67M → 174.01M（−6.8%，省 12.7M）`**、峰值 **`982.5K → 542.8K（−44.8%）`**、耗时比 `v0.3.4` 快 **`−41.0%`（省 50.8 分钟）**、比原版快 **`−23.4%`**，**`0` 原生大压缩**。
-- **LongDS-145（实价计量）KV `99.32%` 全场第一 + `L2=0` 零原生压缩**：L3 升主力后全程 **`L1=21 / L2=0 / L3=32 / 0 原生压缩`**，峰值压降 **`983.6K → 605.5K（−38.4% vs 原版，−28.8% vs v0.3.4）`**，未缓存计费输入 **`2.17M`（比 `v0.3.4` 直省 `−48.8%` 且低于原版）**，耗时比 `v0.3.4` 快 **`−28.3%`**，准确率 **`63/145`**（较零成本 `flat` 组 `49/145` 反涨 `+14` 题，`movies 2 → 13/34`）。
-- **本地/零成本模式验证（`rentCost: () => 0`）**：零费率路由自动进入 `local/flat`（`L2=0`、零常规破缓存），React-8 拿下 **`S4–S8` 连续 `5/8` 满分**、耗时 **`4,354.2s`（快 41%）**、**`0` 原生压缩**。
+- **Multi-step SWE React-8 精度领先 `+5.50pp` + 峰值直降 `−37.3%`**：严格满分 **`0/8 → 2/8`（`S4 & S5` 连满 100%）**，`S1–S7` 全线 `≥ 95.5%`（前 7 阶均分 **`98.20%`** vs 原版 `92.04%`），8 阶均分 **`87.76%`**（vs 原版 `82.26%`）；S5 触发 `L3=4` 后水位从 `616.1K` 直降至 **`172.8K (−72%)`**，总输入 **`186.67M → 160.79M (−13.9%，省 2,588 万 Token)`**，端到端狂快 **37.4 分钟（`5,729.2s → 3,487.7s, −39.1%`）**，**`0` 原生大压缩**（原版 1 次）。
+- **LongDS-145 零误拒稳定运转**：P0 修复后全集 `L3=18` 次（LongDS `12` 次 + SWE `6` 次）**`0` 次** `Fold must be called alone` 锁死；LongDS-145 **`73/145`**（较 `v0.4.0` 的 `63/145` 回升 **`+10 题`**，其中 `football 31/42` 反超原版 `29/42`），KV **`98.72%`**，耗时 `4,313.3s` 略快于原版 `4,334.4s`；全集端到端快 **37.7 分钟（`−22.5%`）**。
 
-![Pi Live Compact v0.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-pi-v040-ds41flash-1m.png)
+![Pi Live Compact v0.4.2 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-pi-v042-ds41flash-1m.png)
 
 <details>
-<summary>历史版本基准 · v0.3.4（DS-V4.1-Flash 1M）、v0.3.3（model-a 1M &amp; 275K 双轨 612 轮）与 v0.3.0（前后端 64 场 &amp; HY4 Flash 1M 206 场）</summary>
+<summary>历史版本基准 · v0.4.0（DS-V4.1-Flash 1M 实价/零成本）、v0.3.4（DS-V4.1-Flash 1M）、v0.3.3（model-a 1M &amp; 275K 双轨 612 轮）与 v0.3.0（前后端 64 场 &amp; HY4 Flash 1M 206 场）</summary>
+
+### v0.4.0 论文 §4.2 原生 1M 全量实测（DeepSeek-V4.1-Flash · K3.2 Flash 终判）
+
+原始结构化数据见 [`docs/benchmark-pi-v040-1m.json`](docs/benchmark-pi-v040-1m.json)：
+
+- **React-8 SWE（实价计量 `known_cloud`）**：8 阶连续均分 `98.88% (+16.62 pp vs 原版)`，终局 `S8 13.76% → 94.35%`，总输入 `−6.8%`、峰值 `542.8K (−44.8%)`、`0` 原生压缩；零成本 `flat` 组（`rentCost: () => 0`）连斩 `S4–S8` 连续 `5/8` 满分。
+- **LongDS-145（实价计量）**：`63/145`（`L1=21 / L2=0 / L3=32 / 0 原生压缩`），KV `99.32%`，峰值 `605.5K (−38.4%)`，未缓存 `2.17M`（低于原版）。
 
 ### v0.3.4 论文 §4.2 原生 1M 全量实测（DeepSeek-V4.1-Flash · 306/306 完赛）
 
@@ -177,10 +183,10 @@ Pi 1.7.0 上，**HY4 Flash (`1M`)**、**GLM‑5.3 Flash (`200K`)** 与 **model-a
 
 | 项目 | 宿主 | 版本 | 安装方式 |
 | --- | --- | --- | --- |
-| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
+| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.3` | `dsh plugin --profile web add dsh-live-compact` |
 | **pi-live-compact**（本仓库） | Pi (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.2` | `pi install npm:pi-live-compact` |
-| codex-live-compact | Codex | `v0.3.0` | — |
-| agy-live-compact | Antigravity | `v0.3.0` | — |
+| [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) | Codex | `v0.3.2` | `npx -y codex-live-compact@latest install` |
+| [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact) | Antigravity | `v0.3.2` | `npx -y agy-live-compact@latest install` |
 
 ### Pi 与 DSH 历史评测
 

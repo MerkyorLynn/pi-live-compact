@@ -1,0 +1,133 @@
+{
+  "updated_at": "2027-01-01T08:22:32+08:00",
+  "plugin_version": "0.4.2",
+  "model": "deepseek-v4.1-flash",
+  "track": "1m",
+  "contextWindow": 1000000,
+  "judge_model": "k3.2-flash",
+  "pricing_mode": "known_cloud_metered",
+  "arms": {
+    "pi-stock": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 0,
+        "cont_mean_pct": 82.26,
+        "per_stage_pct": [
+          91.9,
+          91.9,
+          91.43,
+          91.43,
+          94.29,
+          93.81,
+          89.54,
+          13.76
+        ],
+        "input_tokens": 186669451,
+        "cached_input_tokens": 184361600,
+        "uncached_input_tokens": 2307851,
+        "peak_input_tokens": 982513,
+        "kv_hit_pct": 98.76,
+        "wall_seconds": 5729.2,
+        "native_compactions": 1,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 85,
+        "input_tokens": 214537290,
+        "cached_input_tokens": 212221184,
+        "uncached_input_tokens": 2316106,
+        "peak_input_tokens": 983595,
+        "kv_hit_pct": 98.92,
+        "wall_seconds": 4334.4,
+        "native_compactions": 1,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0,
+        "per_project_k32flash": {
+          "food": {
+            "correct": 20,
+            "total": 33
+          },
+          "football": {
+            "correct": 29,
+            "total": 42
+          },
+          "earthquakes": {
+            "correct": 23,
+            "total": 36
+          },
+          "movies": {
+            "correct": 13,
+            "total": 34
+          }
+        }
+      }
+    },
+    "pi-live-0.4.2-metered": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 2,
+        "cont_mean_pct": 87.76,
+        "per_stage_pct": [
+          97.62,
+          97.62,
+          97.14,
+          100.0,
+          100.0,
+          99.52,
+          95.51,
+          14.67
+        ],
+        "input_tokens": 160786675,
+        "cached_input_tokens": 157683200,
+        "uncached_input_tokens": 3103475,
+        "peak_input_tokens": 616098,
+        "kv_hit_pct": 98.07,
+        "wall_seconds": 3487.7,
+        "native_compactions": 0,
+        "L1": 141,
+        "L2": 74,
+        "L3": 6
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 73,
+        "input_tokens": 346556908,
+        "cached_input_tokens": 342136960,
+        "uncached_input_tokens": 4419948,
+        "peak_input_tokens": 983419,
+        "kv_hit_pct": 98.72,
+        "wall_seconds": 4313.3,
+        "native_compactions": 1,
+        "L1": 20,
+        "L2": 43,
+        "L3": 12,
+        "per_project_k32flash": {
+          "food": {
+            "correct": 18,
+            "total": 33
+          },
+          "football": {
+            "correct": 31,
+            "total": 42
+          },
+          "earthquakes": {
+            "correct": 16,
+            "total": 36
+          },
+          "movies": {
+            "correct": 8,
+            "total": 34
+          }
+        }
+      }
+    }
+  }
+}
