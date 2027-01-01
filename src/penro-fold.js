@@ -559,11 +559,13 @@ function noticeEntry(first, last, tokens, title) {
 }
 
 function renderNotice(entries, { work, summaries, tail }, decision, tier) {
+  const maxChanges = decision.maxChanges ?? changeLimit(decision);
   return [
     "<live_compact_notice>",
     "Completed ranges: " + entries + ".",
     "Protected tail: " + (tail ?? "latest user request") + ".",
     "Each listed entry is a separate block. Never span across listed entries or user/protected turns.",
+    `Submit 1–${maxChanges} changes in one call.`,
     ...(decision.urgent ? ["Low headroom. Fold now."] : []),
     ...(work ? ["Prefer one summary per completed block, using its full range. Use text:null to delete obsolete work."] : []),
     ...(summaries && !decision.revisionOnly ? [
@@ -571,7 +573,7 @@ function renderNotice(entries, { work, summaries, tail }, decision, tier) {
       "To merge disjoint summaries, use text:null on earlier ones and write merged state on the last.",
     ] : []),
     ...(summaries && decision.revisionOnly ? ["Only revise a single summary for a factual correction. No summary merges or deletions."] : []),
-    "Call live_compact_context alone with action=fold, changes=[{start_id,end_id?,text}] in order. For A..B use start_id=A, end_id=B. For one ID omit end_id.",
+    "Call live_compact_context alone: action=fold, changes=[{start_id,end_id?,text}] in order. For A..B: start_id=A,end_id=B.",
     ...(summaries && tier.preset === "experimental" ? ["For one summary use correction:true to append a fact, or override:true to rewrite without shrinking."] : []),
     tier.fidelityContract ? fidelityContract : "Keep constraints, decisions, evidence, failures and next actions.",
     "</live_compact_notice>",
@@ -635,30 +637,46 @@ function blockingReason(group, kind, spans) {
   if (spans.get(group.id) !== groupFingerprint(group)) return "stale group";
 }
 
-function largestBlockHint(groups, grant, safe) {
+function matchingListedEntries(groups, start, end, grant, used) {
+  const ids = new Set(groups.slice(start, end + 1).map(g => g.id));
+  for (const pool of used.values()) for (const id of pool) ids.delete(id);
+  return (grant.ranges ?? [])
+    .filter(({ startId, endId }) => ids.has(startId) && ids.has(endId))
+    .map(({ startId, endId }) => rangeLabel(startId, endId)).join(", ");
+}
+
+function listedBlockHints(groups, grant, safe, start, end, used) {
   // Recheck whole listed blocks in their original order, including interior
   // groups that may have disappeared or changed since the invitation.
   if (!grant.ranges?.length || !grant.blocks) return "";
-  groups = groups.filter(g => g.kind !== "anchor");
+  const visible = groups.filter(g => g.kind !== "anchor");
   const members = grant.ranges.map(() => []);
   for (const [id, index] of grant.blocks) members[index]?.push(id);
-  const candidates = grant.ranges.toSorted((a, b) => b.tokens - a.tokens);
-  for (const { startId, endId, kind, tokens } of candidates) {
+  const ranges = grant.ranges.filter(({ startId, endId, kind }) => {
     const ids = members[grant.blocks.get(startId)];
-    if (ids?.[0] !== startId || ids.at(-1) !== endId) continue;
-    const start = groups.findIndex(g => g.id === startId);
-    if (start < 0 || start + ids.length >= groups.length || deletionBoundaryError(grant.decision, ids)) continue;
-    if (ids.every((id, i) => {
-      const g = groups[start + i];
+    if (ids?.[0] !== startId || ids.at(-1) !== endId) return false;
+    const first = visible.findIndex(g => g.id === startId);
+    if (first < 0 || first + ids.length >= visible.length || deletionBoundaryError(grant.decision, ids)) return false;
+    return ids.every((id, i) => {
+      const g = visible[first + i];
       return g.id === id && safe.has(g) && !blockingReason(g, kind, grant.spans);
-    })) return ` Largest legal block: ${rangeLabel(startId, endId)} (~${tokens} tokens).`;
-  }
-  return "";
+    });
+  });
+  if (!ranges.length) return "";
+  const splits = matchingListedEntries(groups, start, end, { ranges }, used);
+  const { startId, endId, tokens } = ranges.toSorted((a, b) => b.tokens - a.tokens)[0];
+  return (splits ? ` Use separate changes: ${splits}.` : "") +
+    ` Largest legal block: ${rangeLabel(startId, endId)} (~${tokens} tokens).`;
 }
 
 export function planFold(groups, grant, changes) {
   const limit = grant?.maxChanges ?? changeLimit(grant?.decision ?? {});
-  if (!Array.isArray(changes) || !changes.length || changes.length > limit) throw Error("Expected 1–" + limit + " changes");
+  if (Array.isArray(changes) && changes.length > limit) {
+    throw Error(`Expected 1–${limit} changes (got ${changes.length}; submit at most ${limit} listed entries in this call and leave remaining entries for a later notice).`);
+  }
+  if (!Array.isArray(changes) || !changes.length) {
+    throw Error(`Expected 1–${limit} changes (got 0; pass 1–${limit} non-overlapping listed entries).`);
+  }
   changes = changes.map(normalizeRange);
   if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   const safe = safeFoldGroups(groups, authorizedGroup(groups, grant.decision));
@@ -692,12 +710,12 @@ export function planFold(groups, grant, changes) {
       const reason = blockingReason(g, span[0].kind, grant.spans) || (!safe.has(g) && "protected source");
       if (reason) {
         throw Error(`Protected range ${start_id}..${end_id} blocked by ${g.id} (${reason}). Split around it and submit separate changes for separate listed entries.` +
-          largestBlockHint(groups, grant, safe));
+          listedBlockHints(groups, grant, safe, start, end, poolIds));
       }
     }
     if (grant.blocks?.get(start_id) !== grant.blocks?.get(end_id)) {
       throw Error(`Range ${start_id}..${end_id} crosses listed blocks. Split at the archive or revision boundary.` +
-        largestBlockHint(groups, grant, safe));
+        listedBlockHints(groups, grant, safe, start, end, poolIds));
     }
     // An intervening unselected summary is not part of either deletion boundary.
     const error = deletionBoundaryError(grant.decision, span.map(g => g.id));
@@ -754,8 +772,15 @@ export function planFold(groups, grant, changes) {
     obs.summaryTokens = estimateTokens(plan.summary);
     const transferred = deleted.reduce((sum, p) => sum + p.observation.removedTokens, 0);
     const minimum = obs.kind === "fold" ? 1 : minimumSaving(obs.removedTokens);
-    if (!plan.override && !plan.correction && obs.removedTokens + transferred - obs.summaryTokens < minimum) {
-      throw Object.assign(Error("Insufficient net saving"), { unprofitable: plan.groupIds });
+    const removed = obs.removedTokens + transferred;
+    const net = removed - obs.summaryTokens;
+    if (!plan.override && !plan.correction && net < minimum) {
+      const overheadTokens = estimateTokens(checkpoint(prefix, target, index));
+      const maxTextTokens = Math.max(0, removed - minimum - overheadTokens);
+      const range = rangeLabel(plan.groupIds[0], plan.groupIds.at(-1));
+      throw Object.assign(Error(`Insufficient net saving for ${range}: removed ${removed} tok - summary ${obs.summaryTokens} tok ` +
+        `(overhead ${overheadTokens} tok) = ${net} tok < required ${minimum} tok; keep summary text <= ${maxTextTokens} tok or pass text:null to delete.`),
+        { unprofitable: plan.groupIds });
     }
   }
   return plans;

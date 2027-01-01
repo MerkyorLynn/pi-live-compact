@@ -1160,12 +1160,14 @@ test("largest legal block excludes changed, missing and unsafe groups across the
     [["r000001", "r000001", 1000], ["r000003", "r000005", 3000]]);
   const invalid = () => planFold(groups, grant, [{ start_id: "r000001..r000005", text: "Done." }]);
   const single = /Largest legal block: r000001 \(~1000 tokens\)\.$/;
+  assert.throws(invalid, /Protected range r000001\.\.r000005 blocked by r000002 \(user turn\).*Use separate changes: r000001, r000003\.\.r000005\./);
   assert.throws(invalid, /Largest legal block: r000003\.\.r000005 \(~3000 tokens\)\.$/);
   groups[3].archivable = false;
   assert.throws(invalid, single);
   groups[3].archivable = true;
   groups[3].messages[0].content = text("stale");
   assert.throws(invalid, single);
+  assert.throws(invalid, /Use separate changes: r000001\. Largest legal block/);
   groups.splice(3, 1);
   assert.throws(invalid, single);
   assert.deepEqual(planFold(groups, grant, [{ start_id: "r000001", text: "Done." }])[0].ids, ["000001"]);
@@ -2268,6 +2270,57 @@ test("P0-A / P0-B emergency relaxation keeps active recency across an interior b
 
 const workItem = (sourceId, tokens) => ({
   sourceId, message: { role: "assistant", content: text("w".repeat(tokens * 4)) },
+});
+
+test("empty changes explain the count and a missing grant offers no retry", () => {
+  const { c, items } = pressureSession(120000);
+  for (const changes of [[], undefined]) {
+    assert.throws(() => planFold([], undefined, changes), {
+      message: "Expected 1–4 changes (got 0; pass 1–4 non-overlapping listed entries).",
+    });
+  }
+  items.push({ sourceId: "call", message: { role: "assistant", content: [contextCall("call", fold("rold"))] } });
+  assert.throws(() => c.queue("call", fold("rold").changes, items, {}), {
+    message: "No current fold notice (grant expired, already used, or paused for this turn; wait for a new <live_compact_notice> and continue the task normally).",
+  });
+});
+
+test("routine notice states its limit and a second oversized batch pauses the turn", () => {
+  const { c, items } = pressureSession(120000);
+  items[0] = workItem("old", 16000);
+  c.policy.updateConfig({ ...c.policy.cfg, rentCost: () => 1e9 });
+  const changes = Array(5).fill({ start_id: "rold", text: null });
+  const count = "Expected 1–4 changes (got 5; submit at most 4 listed entries in this call and leave remaining entries for a later notice).";
+  for (const [id, status] of [
+    ["first", " (1 retry left on next step; a second rejection pauses stage fold for this turn.)"],
+    ["second", " (0 retries left; stage fold is now paused for this turn—continue the task normally.)"],
+  ]) {
+    assert.match(c.notice(items), /Submit 1–4 changes in one call\./);
+    const message = { role: "assistant", content: [contextCall(id, { action: "fold", changes })] };
+    items.push({ sourceId: id, message });
+    assert.throws(() => c.queue(id, changes, items, {}), { message: count + status });
+    const result = { role: "toolResult", toolCallId: id, toolName, content: text(count + status), isError: true };
+    items.push({ sourceId: "res" + id, message: result });
+    c.observe(message, [result], undefined, id);
+  }
+  assert.equal(c.strikes, 2);
+  assert.throws(() => c.queue("third", changes, items, {}), { message: PAUSED });
+});
+
+test("urgent notice states its limit and rejected savings show exact costs and backoff", () => {
+  const backoff = " (1 retry left on other listed entries; this range is backed off for 32 steps.)";
+  for (const [length, reason] of [
+    [4200, "Insufficient net saving for rold: removed 1000 tok - summary 1104 tok (overhead 54 tok) = -104 tok < required 256 tok; keep summary text <= 690 tok or pass text:null to delete."],
+    [2400, "Insufficient net saving after maintenance exchange: gross saving 346 tok - call+receipt 654 tok = -308 tok < required 1 tok; shorten summary text by >= 309 tok (or fold a larger listed entry)."],
+  ]) {
+    const { c, items } = pressureSession(198000);
+    items[0] = workItem("old", 1000);
+    assert.match(c.notice(items), /Submit 1–8 changes in one call\./);
+    const changes = [{ start_id: "rold", text: "y".repeat(length) }];
+    items.push({ sourceId: "call", message: { role: "assistant", content: [contextCall("call", { action: "fold", changes })] } });
+    assert.throws(() => c.queue("call", changes, items, {}), { message: reason + backoff });
+    assert.equal(c.failedRanges.size, 1);
+  }
 });
 
 test("P0-B at 172800 the 1840-token offer before a barrier cannot stop relaxation at B", () => {
@@ -3548,6 +3601,8 @@ test("P1-6 reject crossing adjacent archive blocks and diagnose an individually 
   }
   assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..r000002", text: null }]),
     /Range r000001\.\.r000002 crosses listed blocks.*Split.*archive.*Largest legal block: r000001 \(~1000 tokens\)\./);
+  assert.throws(() => planFold(groups, grant, [{ start_id: "r000001..r000002", text: null }]),
+    /Use separate changes: r000001, r000002\./);
   assert.deepEqual(planFold(groups, grant, [{ start_id: "r000001", text: "Done." }])[0].ids, ["000001"]);
   assert.throws(() => planFold(groups, grant, [{ start_id: "r000002..r000004", text: null }]), /unauthorized/);
 });

@@ -625,10 +625,14 @@ export class PenroSessionController {
     this.receipts.clear();
     if (this.foldPaused()) throw Error(PAUSED);
     const groups = groupsOf(items);
+    let validating = false;
     try {
       const active = soloCall(groups, callId);
-      if (this.intent || !this.grant || this.grant.key !== prefixKey(groups.slice(0, -1))) throw Error("No current fold notice");
+      if (this.intent || !this.grant || this.grant.key !== prefixKey(groups.slice(0, -1))) {
+        throw Error("No current fold notice (grant expired, already used, or paused for this turn; wait for a new <live_compact_notice> and continue the task normally).");
+      }
       const { bypass } = this.grant;
+      validating = true;
       const plans = planFold(groups, this.grant, changes);
       for (const plan of plans) plan.range = attemptedRange(this.grant, plan.groupIds);
       const receipt = { queued: plans.map(plan => plan.target), boundary: "turn_end" };
@@ -640,10 +644,15 @@ export class PenroSessionController {
       const revision = !bypass && plans.every(p => p.correction || p.override);
       const minimumSaving = bypass ? MIN_URGENT_RELIEF : Math.max(1, this.grant.minimumSaving ?? 0);
       const exchangeBudget = revision ? undefined : saved - minimumSaving;
-      if (!revision && active.tokens + estimateTokens(JSON.stringify(receipt)) > exchangeBudget) {
+      const exchangeTokens = active.tokens + estimateTokens(JSON.stringify(receipt));
+      const netAfterExchange = saved - exchangeTokens;
+      if (!revision && netAfterExchange < minimumSaving) {
+        const deficit = minimumSaving - netAfterExchange;
         this.backoff(plans.map(p => p.range), "exchange_cost");
-        throw Error("Insufficient net saving after maintenance exchange");
+        throw Error(`Insufficient net saving after maintenance exchange: gross saving ${saved} tok - call+receipt ${exchangeTokens} tok = ` +
+          `${netAfterExchange} tok < required ${minimumSaving} tok; shorten summary text by >= ${deficit} tok (or fold a larger listed entry).`);
       }
+      validating = false;
       archivePlans(plans, state);
       this.intent = { callId, active: active.id, plans, key: this.grant.key, exchangeBudget, minimumSaving };
       this.grant = undefined;
@@ -651,6 +660,19 @@ export class PenroSessionController {
     } catch (error) {
       if (error.unprofitable) this.backoff([attemptedRange(this.grant, error.unprofitable)], "summary_cost");
       this.rejectAttempt(error.message, error.message !== "Fold must be called alone" && groups.at(-1)?.id);
+      if (!validating || error.message === "No current fold notice") throw error;
+      let trailer;
+      if (this.foldPaused()) {
+        trailer = " (0 retries left; stage fold is now paused for this turn—continue the task normally.)";
+      } else if (this.followUp?.kind !== "retry") {
+        trailer = " (0 retries left for this notice; wait for the next notice and continue the task normally.)";
+      } else if (error.unprofitable || /maintenance exchange/i.test(error.message)) {
+        trailer = ` (1 retry left on other listed entries; this range is backed off for ${BACKOFF_STEPS} steps.)`;
+      } else {
+        trailer = " (1 retry left on next step; a second rejection pauses stage fold for this turn.)";
+      }
+      // Keep the copyable legal block hint last.
+      error.message = error.message.replace(/( Largest legal block: .*)?$/, trailer + "$1");
       throw error;
     }
   }
