@@ -6,7 +6,7 @@
 
 [中文](README.md) · Penro Loop v1.2.1
 
-**v0.4.2 · P0 hotfix (2027-01-01)** Cancelling a streamed reply (Esc/Ctrl-C), a turn timeout, or a streaming error can leave an assistant message with an unexecuted `toolCall` and `stopReason: "aborted"` or `"error"`. Previously, `soloCall()` then rejected every subsequent standalone `live_compact_context fold` in that session with `Fold must be called alone`. Pairing now skips these messages. They remain non-foldable (`complete: false`) so Pi’s `transformMessages` cannot discard a checkpoint with them.
+**v0.4.3 · 2027-01-02** Each L3 fold notice now states how many changes you can submit. If a fold fails, the error shows which ranges to split or how many tokens to cut, plus the remaining retry count. Two rejections still pause folding for the turn.
 
 **L3 is now the primary semantic engine. L2 is the lossless fallback under high pressure.** L1 archives long tool results on arrival. L3 invites the model to summarize completed stages. When space runs low, L2 can replace older results with cards that point back to the originals. Pi keeps the session history and handles native compaction.
 
@@ -35,8 +35,8 @@ pi install npm:pi-live-compact
 
 | Project | Host | Version | Install |
 | --- | --- | --- | --- |
-| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.3` | `dsh plugin --profile web add dsh-live-compact` |
-| **pi-live-compact** | Pi | `v0.4.2` | `pi install npm:pi-live-compact` |
+| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | DSH | `v1.4.4` | `dsh plugin --profile web add dsh-live-compact` |
+| **pi-live-compact** | Pi | `v0.4.3` | `pi install npm:pi-live-compact` |
 | [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) | Codex | `v0.3.2` | `npx -y codex-live-compact@latest install` |
 | [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact) | Antigravity | `v0.3.2` | `npx -y agy-live-compact@latest install` |
 

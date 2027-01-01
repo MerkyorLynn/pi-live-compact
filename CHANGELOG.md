@@ -1,3 +1,9 @@
+## 0.4.3 (2027-01-02)
+
+- L3 折叠校验失败时，提示实际提交数量、可拆分的区间或净节省缺口，并给出摘要长度建议和剩余重试次数。同一回合连续两次被拒后仍会暂停折叠。
+- 折叠通知显示本次可提交的变更数，常规最多 4 项，紧急或触发价格阶梯时最多 8 项。
+- 感谢 @Augus1217 在 [PR #17](https://github.com/MerkyorLynn/pi-live-compact/pull/17) 中将 GitHub Actions 升级至 v7。
+
 ## 0.4.2 (2027-01-01)
 
 - **P0** 修复 L3 折叠在流式回复中断（Esc/Ctrl-C、回合超时）或出错后失效的问题。只要一条助手消息（`stopReason: "aborted"` 或 `"error"`）含未执行的 `toolCall`，`soloCall()` 就会拒绝该会话后续所有单独的 `live_compact_context fold` 调用，报错 `Fold must be called alone`。现在配对检查跳过这些消息，并保留 `complete: false`，避免 Pi 的 `transformMessages` 移除折叠检查点。
